@@ -432,7 +432,8 @@ pub async fn import_job_result(
             import_internship_search_output(paths, &job.id, payload, output)
         }
         "full_run" | "full_search" | "research_pi" => {
-            let bytes = fs::read(workspace.join("output/search-results.json"))?;
+            let result_path = workspace.join("output/search-results.json");
+            let bytes = fs::read(&result_path).with_context(|| format!("无法导入搜索结果文件 {}；请检查模型是否已交付结果及工作区访问权限", result_path.display()))?;
             let output: SearchOutput = serde_json::from_slice(&bytes)
                 .map_err(|error| SearchContractError(error.to_string()))?;
             ensure_protocol_version(output.schema_version, "search-results.json")

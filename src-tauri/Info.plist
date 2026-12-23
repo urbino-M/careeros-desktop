@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>CareerOS</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.careeros.desktop</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>CareerOS uses your microphone only when you start interview transcription. Audio is processed for live captions and is not recorded to disk.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>CareerOS transcribes interview audio when you start assistance. Choose on-device-only mode to prevent speech audio from being sent to Apple's speech service.</string>
+</dict>
+</plist>

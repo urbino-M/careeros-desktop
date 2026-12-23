@@ -420,6 +420,7 @@ export type ApplicationTab =
 export type ApplicationView = "opportunities" | "strategy";
 
 export type AppRoute =
+  | { page: "interview"; sessionId?: string; overlay?: boolean }
   | { page: "dashboard" }
   | { page: "automation"; composer?: AutomationComposer }
   | { page: "applications"; careerSystem: CareerSystem; status: ApplicationFilter; view?: ApplicationView; category?: OpportunityCategory }

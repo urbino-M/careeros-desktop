@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/runtime/codex": "resources/runtime/codex",
+      "resources/runtime/codex-code-mode-host": "resources/runtime/codex-code-mode-host",
+      "resources/runtime/typst": "resources/runtime/typst",
+      "resources/runtime/libonnxruntime.so.1.23.2": "resources/runtime/libonnxruntime.so.1.23.2"
+    }
+  }
+}

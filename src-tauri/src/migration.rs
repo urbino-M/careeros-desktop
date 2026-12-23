@@ -15,7 +15,7 @@ const NATIVE_MIGRATION: &str = include_str!("../migrations/0008_native_desktop.s
 const REPLY_ROUTING_MIGRATION: &str = include_str!("../migrations/0009_reply_routing_and_submission_status.sql");
 const RESPONSES_PROVIDERS_MIGRATION: &str = include_str!("../migrations/0010_responses_model_providers.sql");
 const SCHEDULER_LEASES_MIGRATION: &str = include_str!("../migrations/0011_scheduler_leases.sql");
-const LATEST_NATIVE_SCHEMA_VERSION: i64 = 16;
+const LATEST_NATIVE_SCHEMA_VERSION: i64 = 19;
 
 pub fn initialize(paths: &AppPaths) -> Result<MigrationReport> {
     initialize_with_legacy_root(paths, None)
@@ -195,6 +195,43 @@ fn apply_native_schema(conn: &mut Connection) -> Result<()> {
     tx.commit()?;
     apply_integration_schema(conn)?;
     apply_current_models(conn)?;
+    apply_interview_schema(conn)?;
+    apply_complete_interview_schema(conn)?;
+    let tx = conn.transaction()?;
+    let applied: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_schema_migrations WHERE version=19)",
+        [], |row| row.get(0),
+    )?;
+    if !applied {
+        tx.execute_batch(include_str!("../migrations/0019_astra_63.sql"))?;
+        tx.execute("INSERT INTO native_schema_migrations(version,name) VALUES(19,'astra-6.3')", [])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn apply_complete_interview_schema(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    let applied: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM native_schema_migrations WHERE version=18)", [], |row| row.get(0))?;
+    if !applied {
+        tx.execute_batch(include_str!("../migrations/0018_interview_complete.sql"))?;
+        tx.execute("INSERT INTO native_schema_migrations(version,name) VALUES(18,'interview-complete')", [])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn apply_interview_schema(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    let applied: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_schema_migrations WHERE version=17)",
+        [], |row| row.get(0),
+    )?;
+    if !applied {
+        tx.execute_batch(include_str!("../migrations/0017_interview_workspace.sql"))?;
+        tx.execute("INSERT INTO native_schema_migrations(version,name) VALUES(17,'interview-workspace')", [])?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -1013,6 +1050,61 @@ mod tests {
     }
 
     #[test]
+    fn v17_interview_upgrade_is_backed_up_preserves_old_data_and_is_idempotent() -> Result<()> {
+        let temp = TempDir::new()?;
+        let root = temp.path().to_path_buf();
+        let paths = AppPaths {
+            database:root.join("database/careeros.sqlite3"),generated:root.join("generated"),profile:root.join("profile"),
+            workspaces:root.join("workspaces"),codex_home:root.join("codex"),backups:root.join("backups"),cache:root.join("cache"),
+            logs:root.join("logs"),runtime:root.join("runtime"),data_root:root,
+        };
+        initialize(&paths)?;
+        let conn = open_migration_connection(&paths.database)?;
+        conn.execute_batch("DROP TABLE native_interview_embeddings; DROP TABLE native_interview_questions; DROP TABLE native_interview_preferences;
+            DELETE FROM native_schema_migrations WHERE version>=18;
+            DROP TABLE native_interview_chunks; DROP TABLE native_interview_documents;
+            DROP TABLE native_interview_sessions; DROP TABLE native_interview_profiles;
+            DELETE FROM native_schema_migrations WHERE version=17;
+            CREATE TABLE user_owned_history(id TEXT PRIMARY KEY,body TEXT NOT NULL);
+            INSERT INTO user_owned_history VALUES('retained','do not rewrite this history');")?;
+        fs::write(paths.generated.join("retained.pdf"),b"saved material version")?;
+        drop(conn);
+        let report = initialize(&paths)?;
+        let backup = Connection::open(report.backup_path.context("v16 upgrade requires backup")?)?;
+        assert_eq!(backup.query_row("SELECT MAX(version) FROM native_schema_migrations",[],|row|row.get::<_,i64>(0))?,16);
+        assert_eq!(backup.query_row("SELECT body FROM user_owned_history WHERE id='retained'",[],|row|row.get::<_,String>(0))?,"do not rewrite this history");
+        assert!(backup.prepare("SELECT id FROM native_interview_profiles").is_err());
+        let conn = open_migration_connection(&paths.database)?;
+        assert_eq!(conn.query_row("SELECT body FROM user_owned_history WHERE id='retained'",[],|row|row.get::<_,String>(0))?,"do not rewrite this history");
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM native_schema_migrations WHERE version=17",[],|row|row.get::<_,i64>(0))?,1);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM native_interview_profiles",[],|row|row.get::<_,i64>(0))?,0);
+        assert!(initialize(&paths)?.backup_path.is_none());
+        assert_eq!(fs::read(paths.generated.join("retained.pdf"))?,b"saved material version");
+        Ok(())
+    }
+
+    #[test]
+    fn v18_upgrade_preserves_v17_session_json_and_backs_up_the_old_schema() -> Result<()> {
+        let temp=TempDir::new()?;let root=temp.path().to_path_buf();
+        let paths=AppPaths {database:root.join("database/careeros.sqlite3"),generated:root.join("generated"),profile:root.join("profile"),workspaces:root.join("workspaces"),codex_home:root.join("codex"),backups:root.join("backups"),cache:root.join("cache"),logs:root.join("logs"),runtime:root.join("runtime"),data_root:root};
+        initialize(&paths)?;
+        let id=uuid::Uuid::new_v4().to_string();let profile_id=uuid::Uuid::new_v4().to_string();
+        let old=serde_json::json!({"id":id,"title":"Retained v17 session","config":{"profileId":profile_id,"mode":"copilot","language":"en-US","domain":"research","providerId":"openai","model":"saved-model","reasoning":"low","knowledgeEnabled":false,"knowledgeFolder":null,"autoAnswer":false,"pauseMs":1200,"assistance":false,"systemPrompt":"","userPrompt":""},"profile":{"id":profile_id,"title":"Retained profile","role":"Engineer","company":"","companyContext":"","jobDescription":"","resume":"Original user facts","instructions":"","createdAt":"2026-10-16T00:00:00Z","updatedAt":"2026-10-16T00:00:00Z"},"createdAt":"2026-10-16T00:00:00Z","endedAt":null,"messages":[],"answers":[],"report":null}).to_string();
+        let conn=open_migration_connection(&paths.database)?;
+        conn.execute("INSERT INTO native_interview_sessions(id,title,mode,created_at,session_json,knowledge_snapshot_json) VALUES(?1,'Retained v17 session','copilot','2026-10-16T00:00:00Z',?2,'[]')",params![id,old])?;
+        conn.execute_batch("DROP TABLE native_interview_embeddings;DROP TABLE native_interview_questions;DROP TABLE native_interview_preferences;DELETE FROM native_schema_migrations WHERE version>=18;")?;drop(conn);
+        let report=initialize(&paths)?;
+        let backup=Connection::open(report.backup_path.context("v18 requires backup")?)?;
+        assert_eq!(backup.query_row("SELECT MAX(version) FROM native_schema_migrations",[],|r|r.get::<_,i64>(0))?,17);
+        assert_eq!(backup.query_row("SELECT session_json FROM native_interview_sessions WHERE id=?1",[&id],|r|r.get::<_,String>(0))?,old);
+        let conn=open_migration_connection(&paths.database)?;
+        assert_eq!(conn.query_row("SELECT session_json FROM native_interview_sessions WHERE id=?1",[&id],|r|r.get::<_,String>(0))?,old);
+        assert_eq!(crate::interview::get_session(&paths,&id)?.profile.resume,"Original user facts");
+        assert_eq!(crate::interview::get_session(&paths,&id)?.config.response_mode(),"manual");
+        assert!(initialize(&paths)?.backup_path.is_none());Ok(())
+    }
+
+    #[test]
     fn branch_schemas_converge_with_backup_without_rewriting_history() -> Result<()> {
         for variant in ["v11", "local12", "local13", "local14", "remote12"] {
             let temp = TempDir::new()?;
@@ -1084,6 +1176,37 @@ mod tests {
     }
 
     #[test]
+    fn v19_adds_astra_once_without_changing_existing_selections() -> Result<()> {
+        let temp = TempDir::new()?;
+        let root = temp.path().to_path_buf();
+        let paths = AppPaths { database:root.join("database/test.sqlite3"),generated:root.join("generated"),profile:root.join("profile"),
+            workspaces:root.join("workspaces"),codex_home:root.join("codex"),backups:root.join("backups"),cache:root.join("cache"),
+            logs:root.join("logs"),runtime:root.join("runtime"),data_root:root };
+        initialize(&paths)?;
+        let conn = Connection::open(&paths.database)?;
+        conn.execute_batch("DELETE FROM native_schema_migrations WHERE version=19;
+            DELETE FROM provider_models WHERE id='openai:gpt-6.3-astra';
+            UPDATE task_model_defaults SET model_id='openai:gpt-6.1-sol' WHERE task_type='full_search';
+            INSERT INTO native_jobs(id,job_type,model_id,status) VALUES('saved','full_search','openai:gpt-5.6-sol','completed');")?;
+        let before = serde_json::to_value(crate::db::task_defaults(&paths.database)?)?;
+        drop(conn);
+        let backup = Connection::open(initialize(&paths)?.backup_path.context("missing v18 backup")?)?;
+        assert_eq!(backup.query_row("SELECT max(version) FROM native_schema_migrations",[],|r|r.get::<_,i64>(0))?,18);
+        let providers = crate::db::providers(&paths.database)?;
+        let astra = providers.iter().find(|p| p.id == "openai").unwrap().models.iter()
+            .find(|m| m.id == "openai:gpt-6.3-astra").unwrap();
+        assert!(astra.enabled && astra.supports_vision && astra.supports_tools);
+        assert_eq!(astra.reasoning_levels, ["low","medium","high","xhigh","max","ultra"]);
+        let conn = Connection::open(&paths.database)?;
+        conn.execute("UPDATE provider_models SET enabled=0 WHERE id='openai:gpt-6.3-astra'", [])?;
+        assert!(initialize(&paths)?.backup_path.is_none());
+        assert_eq!(serde_json::to_value(crate::db::task_defaults(&paths.database)?)?, before);
+        assert!(!conn.query_row("SELECT enabled FROM provider_models WHERE id='openai:gpt-6.3-astra'",[],|r|r.get::<_,bool>(0))?);
+        assert_eq!(conn.query_row("SELECT model_id FROM native_jobs WHERE id='saved'",[],|r|r.get::<_,String>(0))?, "openai:gpt-5.6-sol");
+        Ok(())
+    }
+
+    #[test]
     fn current_models_preserve_defaults_and_sync_runtime_capabilities() -> Result<()> {
         let temp = TempDir::new()?;
         let root = temp.path().to_path_buf();
@@ -1091,15 +1214,19 @@ mod tests {
             workspaces:root.join("workspaces"),codex_home:root.join("codex"),backups:root.join("backups"),cache:root.join("cache"),
             logs:root.join("logs"),runtime:root.join("runtime"),data_root:root };
         initialize(&paths)?;
-        let before = crate::db::task_defaults(&paths.database)?;
         let conn = Connection::open(&paths.database)?;
-        assert_eq!(conn.query_row("SELECT COUNT(*) FROM provider_models WHERE model_slug LIKE 'gpt-6%'",[],|r|r.get::<_,i64>(0))?,4);
+        conn.execute("UPDATE task_model_defaults SET model_id='openai:gpt-6-luna' WHERE task_type='maintenance'",[])?;
+        conn.execute("UPDATE task_model_defaults SET model_id='openai:gpt-6-astra' WHERE task_type!='maintenance'",[])?;
+        let before = crate::db::task_defaults(&paths.database)?;
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM provider_models WHERE model_slug IN ('gpt-6.1-sol','gpt-6-astra','gpt-6-sol','gpt-6-luna','gpt-6.3-astra')",[],|r|r.get::<_,i64>(0))?,5);
         conn.execute("UPDATE provider_models SET enabled=0 WHERE model_slug='gpt-6.1-sol'",[])?;
         drop(conn);
         crate::db::sync_codex_models(&paths.database,&serde_json::json!({"data":[{
             "model":"gpt-6.1-sol","displayName":"GPT-6.1 Sol","inputModalities":["text","image"],
             "supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"max"},{"reasoningEffort":"ultra"}]
-        },{"model":"hidden-model","hidden":true}]}))?;
+        },{"model":"gpt-6-astra","supportedReasoningEfforts":[{"reasoningEffort":"high"}]},
+          {"model":"gpt-6-luna","supportedReasoningEfforts":[{"reasoningEffort":"medium"},{"reasoningEffort":"high"}]},
+          {"model":"hidden-model","hidden":true}]}))?;
         initialize(&paths)?;
         assert_eq!(serde_json::to_value(before)?,serde_json::to_value(crate::db::task_defaults(&paths.database)?)?);
         let providers = crate::db::providers(&paths.database)?;

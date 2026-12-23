@@ -11,61 +11,57 @@ Component: OpenAI Codex CLI
 
 Upstream project: [openai/codex](https://github.com/openai/codex)
 
-Distribution: Each production Tauri bundle includes the Codex CLI binary for
-its target platform under `src-tauri/resources/runtime/`. Release automation
-downloads the pinned official upstream asset and verifies its SHA256 before
-packaging. CareerOS invokes it as a separate process through the Codex App
-Server protocol. An explicit
-`CAREEROS_CODEX_BIN` override can select another user-provided binary; if the
-bundled runtime is unavailable, the development/runtime lookup also checks the
-documented data directory and common system installation paths.
+CareerOS uses the Codex App Server protocol. Each supported desktop build
+ships the CLI, code-mode host and exec server from one official
+[Codex release](https://github.com/openai/codex/releases/tag/rust-v0.180.0).
+Windows also ships the matching command runner and sandbox setup tools.
+The build verifies the archive and each selected file against
+[`script/codex-runtime.json`](script/codex-runtime.json). That manifest records
+the SHA256 of each executable, including the helpers. The build omits the
+optional upstream voice package. CareerOS uses its own interview audio helper.
+
+The following hashes describe the unmodified release inputs. Signing the
+macOS application may change signature metadata.
 
 ### Apple Silicon build record
 
 ```text
 Component: OpenAI Codex CLI
-Version: 0.162.1
-Upstream tag: rust-v0.162.1
-Platform: aarch64-apple-darwin (Apple Silicon)
-SHA256: 74c6a6d263f40d65f99c27a815275f5b4ed0bcc2baecc396b4cf3255498bdfc0
+Version: 0.180.0
+Upstream tag: rust-v0.180.0
+Platform: aarch64-apple-darwin
+Archive: codex-package-aarch64-apple-darwin.tar.gz
+Archive SHA256: 5f97f7d00c22de7823bfd2da5561a0f76c444749b7b0917fd6ffaa33831934b1
+SHA256: 80203a1d83c9e8ec14ae4089f33adc3cd0d9df1007498cb129f14b2fe811316c
 License: Apache-2.0
 Modified: No
 ```
-
-The `Modified: No` statement was verified by downloading the official
-`codex-aarch64-apple-darwin.tar.gz` asset for `rust-v0.162.1`, verifying the
-archive SHA256
-`b293a0fcdd871900a44c0a4f40a1aa401b31e02854f790ebdb8bd5d1177fd1fe`,
-and comparing the extracted executable byte-for-byte with the release input.
-The macOS packaging step then replaces code-signature metadata with an ad-hoc
-signature so the complete application bundle can pass strict local validation;
-it does not modify the executable code.
 
 ### Windows x64 build record
 
 ```text
 Component: OpenAI Codex CLI
-Version: 0.162.1
-Upstream tag: rust-v0.162.1
+Version: 0.180.0
+Upstream tag: rust-v0.180.0
 Platform: x86_64-pc-windows-msvc
-SHA256: dd13bdb162a184fa04039488b234a8258ef9b76f84e926c505d5742b19249a6a
+Archive: codex-package-x86_64-pc-windows-msvc.tar.gz
+Archive SHA256: d2a45511115ca306fe7827d55e202af3ac25a200962a6ac4cdbb35a621dcfa8b
+SHA256: 1ced3037c27ab68bd7e53e7ef5801293fea743ec7474b6318d2788c8d0bbf9a2
 License: Apache-2.0
 Modified: No
 ```
 
-The Windows binary is the official
-`codex-x86_64-pc-windows-msvc.exe` asset for `rust-v0.162.1`. Its SHA256 is
-checked before every release build.
+Copyright 2025 OpenAI. The upstream NOTICE retains attribution for code
+derived from Ratatui. The distribution includes the Apache-2.0 license and
+NOTICE. See [LICENSE](licenses/openai-codex-LICENSE.txt) and
+[NOTICE](licenses/openai-codex-NOTICE.txt).
 
-Copyright: Copyright 2025 OpenAI. The corresponding upstream NOTICE also
-retains attribution for code derived from Ratatui.
+## ripgrep
 
-License files:
-
-- `licenses/openai-codex-LICENSE.txt`
-- `licenses/openai-codex-NOTICE.txt`
-
-OpenAI Codex CLI is not licensed under the CareerOS MIT License.
+The official Codex packages also contain [ripgrep](https://github.com/BurntSushi/ripgrep)
+under `codex-path`. CareerOS distributes these unmodified binaries under
+the [MIT license](licenses/ripgrep-LICENSE-MIT.txt). The runtime includes
+the license text, and the Codex manifest records both binary hashes.
 
 ## Typst CLI
 
@@ -124,6 +120,17 @@ License files:
 
 Typst CLI is not licensed under the CareerOS MIT License. Its upstream NOTICE
 contains additional third-party attributions that remain applicable.
+
+## Local interview search
+
+CareerOS includes the quantized multilingual MiniLM model and tokenizer from
+[Qdrant](https://huggingface.co/Qdrant/paraphrase-multilingual-MiniLM-L12-v2-onnx-Q/tree/faf4aa4225822f3bc6376869cb1164e8e3feedd0)
+under Apache-2.0. The bundled `interview-semantic` directory includes its
+license, model card and a file manifest with source URLs and SHA256 values.
+
+[ONNX Runtime 1.23.2](https://github.com/microsoft/onnxruntime/tree/v1.23.2)
+is distributed under the MIT License. The runtime directory includes
+`INTERVIEW-ONNX-LICENSE`.
 
 ## Package-managed dependencies
 

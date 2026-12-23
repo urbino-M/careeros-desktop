@@ -923,11 +923,65 @@ pub fn providers(path: &Path) -> Result<Vec<ProviderInfo>> {
         .collect()
 }
 
-// Add the runtime's current catalog without rewriting user defaults/history.
+// Only affects the built-in ChatGPT/Codex route. Relay model IDs are independent.
+pub fn reconcile_recorded_model_rejections(path: &Path) -> Result<()> {
+    let conn = connect(path)?;
+    let slugs: Vec<String> = {
+        let mut statement = conn.prepare("SELECT DISTINCT m.model_slug FROM native_jobs j
+            JOIN provider_models m ON m.id=j.model_id AND m.provider_id='openai'
+            LEFT JOIN provider_accounts a ON a.id=j.account_id
+            WHERE j.provider_id='openai' AND m.enabled=1
+            AND j.finished_at>=COALESCE(a.last_validated_at,'')
+            AND (instr(j.error,'model is not supported when using Codex with a ChatGPT account')>0
+              OR instr(j.error,'ChatGPT/Codex 当前不支持模型')>0)")?;
+        let rows = statement.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        rows
+    };
+    drop(conn);
+    for slug in slugs { reject_codex_model(path,&slug)?; }
+    Ok(())
+}
+
+pub fn reject_codex_model(path: &Path, slug: &str) -> Result<()> {
+    let mut conn = connect(path)?;
+    let tx = conn.transaction()?;
+    tx.execute("UPDATE provider_models SET enabled=0,
+        metadata_json=json_set(metadata_json,'$.runtimeRejected',true)
+        WHERE provider_id='openai' AND model_slug=?1",[slug])?;
+    repair_codex_defaults(&tx,slug)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn repair_codex_defaults(tx: &Connection, slug: &str) -> Result<()> {
+    // Preserve workload tiers and explicit choices except an unavailable default.
+    let preferred: &[&str] = if slug.contains("luna") { &["gpt-6-luna"] }
+        else { &["gpt-6.1-sol","gpt-6-sol"] };
+    for replacement in preferred {
+        let id = format!("openai:{replacement}");
+        let levels: Option<String> = tx.query_row("SELECT metadata_json FROM provider_models WHERE id=?1 AND enabled=1",[&id],|r|r.get(0)).optional()?;
+        let Some(metadata) = levels else { continue; };
+        let supported = reasoning_levels(&metadata,"openai");
+        let current: Vec<(String,String)> = {
+            let mut statement=tx.prepare("SELECT task_type,reasoning FROM task_model_defaults WHERE provider_id='openai' AND model_id=?1")?;
+            let rows=statement.query_map([format!("openai:{slug}")],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+            rows
+        };
+        for (task,effort) in current {
+            let next = if supported.contains(&effort) { effort } else if supported.iter().any(|s|s=="high") { "high".to_owned() } else { supported[0].clone() };
+            tx.execute("UPDATE task_model_defaults SET model_id=?2,reasoning=?3 WHERE task_type=?1",params![task,id,next])?;
+        }
+        break;
+    }
+    Ok(())
+}
+
+// A non-empty, valid runtime catalog reconciles availability; historical jobs stay intact.
 pub fn sync_codex_models(path: &Path, catalog: &serde_json::Value) -> Result<()> {
     let data = catalog.get("data").and_then(|v| v.as_array()).context("Codex 模型列表格式不正确")?;
     let mut conn = connect(path)?;
     let tx = conn.transaction()?;
+    let mut visible = Vec::new();
     for item in data {
         if item.get("hidden").and_then(|v|v.as_bool()) == Some(true) { continue; }
         let Some(slug) = item.get("model").and_then(|v|v.as_str()).filter(|s|!s.is_empty()) else { continue; };
@@ -935,14 +989,37 @@ pub fn sync_codex_models(path: &Path, catalog: &serde_json::Value) -> Result<()>
             .filter_map(|v|v.get("reasoningEffort").and_then(|v|v.as_str()))
             .filter(|s| matches!(*s,"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|"ultra")).collect();
         if levels.is_empty() { continue; }
+        visible.push(slug.to_owned());
         let name = item.get("displayName").and_then(|v|v.as_str()).unwrap_or(slug);
         let vision = item.get("inputModalities").and_then(|v|v.as_array()).is_some_and(|v|v.iter().any(|i|i.as_str()==Some("image")));
         tx.execute("INSERT INTO provider_models(id,provider_id,model_slug,display_name,supports_reasoning,supports_tools,supports_vision,metadata_json)
             VALUES(?1,'openai',?2,?3,1,1,?4,?5)
             ON CONFLICT(provider_id,model_slug) DO UPDATE SET display_name=excluded.display_name,
-            supports_vision=excluded.supports_vision,metadata_json=excluded.metadata_json,updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')",
+            supports_vision=excluded.supports_vision,
+            enabled=CASE WHEN json_extract(provider_models.metadata_json,'$.catalogUnavailable')=1
+                AND COALESCE(json_extract(provider_models.metadata_json,'$.runtimeRejected'),0)=0 THEN 1 ELSE provider_models.enabled END,
+            metadata_json=json_remove(json_patch(provider_models.metadata_json,excluded.metadata_json),'$.catalogUnavailable'),
+            updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')",
             params![format!("openai:{slug}"),slug,name,vision,serde_json::json!({"reasoningLevels":levels}).to_string()])?;
     }
+    // An empty/invalid response must not disable the entire provider.
+    if visible.is_empty() { bail!("Codex 没有返回有效的模型目录，原模型设置未改动"); }
+    let previous: Vec<String> = {
+        let mut statement=tx.prepare("SELECT model_slug FROM provider_models WHERE provider_id='openai' AND enabled=1")?;
+        let rows=statement.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        rows
+    };
+    for slug in previous.iter().filter(|s| !visible.contains(s)) {
+        tx.execute("UPDATE provider_models SET enabled=0,metadata_json=json_set(metadata_json,'$.catalogUnavailable',true)
+            WHERE provider_id='openai' AND model_slug=?1",[slug])?;
+    }
+    // Also reconcile defaults for already rejected models on explicit refresh.
+    let unavailable:Vec<String> = {
+        let mut statement=tx.prepare("SELECT model_slug FROM provider_models WHERE provider_id='openai' AND enabled=0")?;
+        let rows=statement.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        rows
+    };
+    for slug in unavailable { repair_codex_defaults(&tx,&slug)?; }
     tx.commit()?;
     Ok(())
 }
@@ -1196,10 +1273,17 @@ pub fn set_openai_auth_kind(path: &Path, auth_kind: &str) -> Result<()> {
         "UPDATE provider_accounts
          SET auth_kind=?2,
              display_name=CASE ?2 WHEN 'api_key' THEN 'OpenAI API Key' ELSE 'ChatGPT / Codex OAuth' END,
-             enabled=1, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
+             enabled=1, last_validated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+             updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
          WHERE id=?1",
         params!["openai-active", auth_kind],
     )?;
+    // A newly authenticated account may have different model access. Only
+    // clear backend rejection, preserving catalog absence and manual disables.
+    conn.execute("UPDATE provider_models SET
+        enabled=CASE WHEN COALESCE(json_extract(metadata_json,'$.catalogUnavailable'),0)=0 THEN 1 ELSE enabled END,
+        metadata_json=json_remove(metadata_json,'$.runtimeRejected')
+        WHERE provider_id='openai' AND json_extract(metadata_json,'$.runtimeRejected')=1",[])?;
     conn.execute(
         "UPDATE task_model_defaults SET account_id='openai-active',
              updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
@@ -1344,6 +1428,14 @@ fn attach_result_targets(conn: &Connection, jobs: &mut [JobSummary]) -> Result<(
             .collect::<std::result::Result<Vec<_>, _>>()?;
     }
     Ok(())
+}
+
+pub fn job_events(path: &Path, job_id: &str) -> Result<Vec<JobEvent>> {
+    let conn=connect(path)?;
+    let mut statement=conn.prepare("SELECT event_type,progress,message,created_at FROM native_job_events WHERE job_id=?1 ORDER BY id")?;
+    let events=statement.query_map([job_id],|r|Ok(JobEvent { event_type:r.get(0)?,progress:r.get(1)?,message:r.get(2)?,created_at:r.get(3)? }))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(events)
 }
 
 fn attach_job_events(conn: &Connection, jobs: &mut [JobSummary]) -> Result<()> {
@@ -1878,6 +1970,16 @@ mod tests {
         assert_eq!(groups.recent[0].max_results, Some(3));
         assert_eq!(groups.recent[0].events.len(), 2);
         assert_eq!(groups.recent[0].events[1].message.as_deref(), Some("结果已完成"));
+
+        let events_conn = connect(&database)?;
+        for index in 0..10 {
+            events_conn.execute("INSERT INTO native_job_events(job_id,event_type,message,created_at) VALUES('native-1','activity',?1,'2026-09-02T01:03:00Z')",[format!("extra-{index}")])?;
+        }
+        assert_eq!(job_groups(&database,10)?.recent[0].events.len(),8);
+        let complete=job_events(&database,"native-1")?;
+        assert_eq!(complete.len(),12);
+        assert_eq!(complete[0].message.as_deref(),Some("任务已加入队列"));
+        assert_eq!(complete.last().unwrap().message.as_deref(),Some("extra-9"));
 
         let conn = connect(&database)?;
         let imported_count: i64 = conn.query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))?;

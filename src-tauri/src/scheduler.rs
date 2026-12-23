@@ -286,6 +286,15 @@ impl Scheduler {
         let model_changed = selected_provider_id != provider_id
             || selected_model_id != model_id
             || selected_reasoning != reasoning;
+        if !model_changed && provider_id == "openai" && last_error.as_deref().is_some_and(|e| e.contains("model is not supported when using Codex with a ChatGPT account") || e.contains("ChatGPT/Codex 当前不支持模型")) {
+            let available: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM provider_models WHERE id=?1 AND provider_id='openai' AND enabled=1)",
+                [&model_id], |r| r.get(0),
+            )?;
+            if !available {
+                bail!("原模型已被 ChatGPT/Codex 拒绝，请用“调整后重新运行”选择其他模型；原会话会保留。");
+            }
+        }
         let selected_snapshot = if model_changed {
             Some(resolve_model_snapshot(
                 &tx,
@@ -642,13 +651,13 @@ impl Scheduler {
         };
         update_progress(&self.db_path, &job.id, 8, "正在启动 Codex")?;
         let model_slug: String = db::connect(&self.db_path)?.query_row(
-            "SELECT model_slug FROM provider_models WHERE id=?1 AND provider_id=?2",
+            "SELECT model_slug FROM provider_models WHERE id=?1 AND provider_id=?2 AND enabled=1",
             params![
                 job.model_id.as_deref().unwrap_or("openai:gpt-5.6-sol"),
                 job.provider_id,
             ],
             |row| row.get(0),
-        ).context("任务快照引用的模型不存在")?;
+        ).context("任务模型当前不可用，请在“调整后重新运行”选择已启用模型；原会话保留")?;
         if job.job_type == "internship_search" {
             return self.execute_internship_search(job, &payload, &workspace, &model_slug, prompt, &contract).await;
         }
@@ -734,6 +743,8 @@ impl Scheduler {
                 thread.clone()).await?;
             thread = Some(result.thread_id); last_turn = result.turn_id;
         }
+        ensure_search_output(workspace, &job.job_type)?;
+        update_activity(&self.db_path,&job.id,"正在校验并保存搜索结果")?;
         let mut business = match workflows::import_job_result(&self.paths,job,payload,workspace).await {
             Ok(value) => value,
             Err(error) if error.downcast_ref::<workflows::SearchContractError>().is_some() => {
@@ -1146,6 +1157,14 @@ fn search_output_path(job_type: &str) -> &'static str {
     }
 }
 
+fn ensure_search_output(workspace: &Path, job_type: &str) -> Result<()> {
+    let path = workspace.join(search_output_path(job_type));
+    if !path.is_file() {
+        bail!("Agent 在补交后仍未生成搜索结果文件：{}。未导入结果；原会话与工作区已保留，请检查工具运行时后重试。",path.display());
+    }
+    Ok(())
+}
+
 fn search_finalization_prompt(job_type: &str, attempt: usize, total: usize) -> String {
     let output_path = search_output_path(job_type);
     format!(
@@ -1154,7 +1173,7 @@ This is finalization turn {attempt} of {total}. Do not call web search, open URL
 Use only the evidence already present in this thread and workspace. Finish the task now: write \
 {output_path} so it conforms exactly to resultContract in CAREEROS_TASK.json, include only \
 evidence-supported candidates, omit unfinished materials during discovery, and validate the JSON file before ending. \
-The turn is not complete until {output_path} exists and is valid."
+If the completed search found no matching opportunities, save a valid result with an empty opportunities array; never fabricate candidates. If tools cannot run, report the exact tool error instead of claiming completion. The turn is not complete until {output_path} exists and is valid."
     )
 }
 
@@ -2883,4 +2902,82 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&event_payload)?["freshInternshipThread"], true);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn missing_search_delivery_reports_its_path_and_accepts_true_empty_results() -> Result<()> {
+        let temp=TempDir::new()?;
+        let scheduler=setup_test_scheduler(&temp)?;
+        let id=scheduler.enqueue(EnqueueRequest { job_type:"full_search".into(),target_type:None,target_id:None,prompt:Some("search".into()),payload:Some(json!({})),provider_id:None,account_id:None,model_id:None,reasoning:None,thread_id:Some("original-thread".into()) })?;
+        let workspace=scheduler.paths.workspaces.join(&id);
+        let error=ensure_search_output(&workspace,"full_search").unwrap_err().to_string();
+        assert!(error.contains("output/search-results.json"));
+        assert!(error.contains("原会话"));
+        let job=db::job_groups(&scheduler.db_path,10)?.queued.remove(0);
+        let error=workflows::import_job_result(&scheduler.paths,&job,&json!({}),&workspace).await.unwrap_err();
+        assert!(format!("{error:#}").contains("无法导入搜索结果文件"));
+        fs::create_dir_all(workspace.join("output"))?;
+        fs::write(workspace.join("output/search-results.json"),br#"{"schemaVersion":1,"opportunities":[]}"#)?;
+        ensure_search_output(&workspace,"full_search")?;
+        let result=workflows::import_job_result(&scheduler.paths,&job,&json!({}),&workspace).await?;
+        assert_eq!(result["outcome"],"no_matches");
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_model_defaults_and_retry_preserve_history_and_original_thread() -> Result<()> {
+        let temp=TempDir::new()?;
+        let scheduler=setup_test_scheduler(&temp)?;
+        let conn=db::connect(&scheduler.db_path)?;
+        conn.execute_batch(include_str!("../migrations/0010_responses_model_providers.sql"))?;
+        conn.execute_batch(include_str!("../migrations/0016_current_models.sql"))?;
+        let id=scheduler.enqueue(EnqueueRequest { job_type:"full_search".into(),target_type:None,target_id:None,prompt:Some("search".into()),payload:Some(json!({})),provider_id:None,account_id:None,model_id:None,reasoning:None,thread_id:Some("original-thread".into()) })?;
+        conn.execute("UPDATE native_jobs SET status='failed',finished_at='2099-01-01T00:00:00Z',error=?2 WHERE id=?1",params![id,"The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account."])?;
+        db::reconcile_recorded_model_rejections(&scheduler.db_path)?;
+        let defaults=db::task_defaults(&scheduler.db_path)?;
+        assert_eq!(defaults.iter().find(|d|d.task_type=="full_search").unwrap().model_id,"openai:gpt-6.1-sol");
+        assert_eq!(defaults.iter().find(|d|d.task_type=="maintenance").unwrap().model_id,"openai:gpt-5.6-luna");
+        assert!(scheduler.retry(&id).unwrap_err().to_string().contains("调整后重新运行"));
+        scheduler.retry_with_options(RetryJobRequest { job_id:id.clone(),model_id:Some("openai:gpt-6.1-sol".into()),provider_id:None,reasoning:None,prompt:None,max_results:None })?;
+        let thread:String=conn.query_row("SELECT thread_id FROM native_jobs WHERE id=?1",[&id],|r|r.get(0))?;
+        assert_eq!(thread,"original-thread");
+        let catalog=json!({"data":[{"model":"gpt-5.6-sol","supportedReasoningEfforts":[{"reasoningEffort":"high"}]},{"model":"gpt-6.1-sol","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]});
+        db::sync_codex_models(&scheduler.db_path,&catalog)?;
+        let enabled:bool=conn.query_row("SELECT enabled FROM provider_models WHERE id='openai:gpt-5.6-sol'",[],|r|r.get(0))?;
+        assert!(!enabled); // A cached catalog cannot undo a real server rejection.
+        let before=db::providers(&scheduler.db_path)?.iter().flat_map(|p|&p.models).filter(|m|m.enabled).count();
+        assert!(db::sync_codex_models(&scheduler.db_path,&json!({"data":[]})).is_err());
+        let after=db::providers(&scheduler.db_path)?.iter().flat_map(|p|&p.models).filter(|m|m.enabled).count();
+        assert_eq!(before,after);
+        assert!(!db::job_events(&scheduler.db_path,&id)?.is_empty());
+        Ok(())
+    }
+
+
+    #[test]
+    fn revalidated_model_retries_with_original_model_and_thread() -> Result<()> {
+        let temp = TempDir::new()?;
+        let scheduler = setup_test_scheduler(&temp)?;
+        let conn = db::connect(&scheduler.db_path)?;
+        conn.execute_batch(include_str!("../migrations/0010_responses_model_providers.sql"))?;
+        conn.execute_batch(include_str!("../migrations/0016_current_models.sql"))?;
+        let id = scheduler.enqueue(EnqueueRequest {
+            job_type: "full_search".into(), target_type: None, target_id: None,
+            prompt: Some("search".into()), payload: Some(json!({})), provider_id: None, account_id: None,
+            model_id: Some("openai:gpt-6.1-sol".into()), reasoning: None,
+            thread_id: Some("original-thread".into()),
+        })?;
+        conn.execute("UPDATE native_jobs SET status='failed',error=?2 WHERE id=?1",
+            params![id, "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account."])?;
+        db::reject_codex_model(&scheduler.db_path, "gpt-6.1-sol")?;
+        assert!(scheduler.retry(&id).is_err());
+        db::set_openai_auth_kind(&scheduler.db_path, "chatgpt_oauth")?;
+        scheduler.retry(&id)?;
+        let state: (String, String, String) = conn.query_row(
+            "SELECT status,model_id,thread_id FROM native_jobs WHERE id=?1", [&id],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+        )?;
+        assert_eq!(state, ("queued".into(), "openai:gpt-6.1-sol".into(), "original-thread".into()));
+        Ok(())
+    }
+
 }

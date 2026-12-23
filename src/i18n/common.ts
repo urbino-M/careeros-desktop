@@ -1,4 +1,5 @@
 export const commonMessages: Record<string, string> = {
+  "面试工作台": "Interview studio",
   "Terra · 平衡": "Terra · Balanced",
   "Luna · 快速": "Luna · Fast",
   "不启用推理": "None",

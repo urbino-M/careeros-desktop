@@ -31,6 +31,9 @@ describe("Automation interface language", () => {
     const message = "陈教授材料读取失败：/fixture/用户原文件.md";
     expect(jobStatusMessage(job("error-test", "failed", "2026-09-08T10:00:00Z", message))).toBe(message);
     expect(jobStatusMessage(job("error-test", "failed", "2026-09-08T10:00:00Z"))).toContain("The task failed.");
+    const unsupported=job("model-error","failed","2026-09-08T10:00:00Z","The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account.");
+    expect(jobStatusMessage(unsupported)).toContain("Choose another");
+    expect(jobStatusMessage(unsupported)).not.toContain("invalid_request_error");
   });
 });
 

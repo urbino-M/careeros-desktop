@@ -160,6 +160,8 @@ export function JobCard({ job, onReload, onNavigate }: { job: JobSummary; onRelo
   const latestActivityAt = events.at(-1)?.createdAt;
   const [retryEditorOpen, setRetryEditorOpen] = useState(false);
   const [actionError, setActionError] = useState("");
+  const [fullEvents, setFullEvents] = useState<JobSummary["events"]>();
+  const [loadingEvents, setLoadingEvents] = useState(false);
   const retryWithOriginalSettings = async () => {
     setActionError("");
     try {
@@ -215,7 +217,15 @@ export function JobCard({ job, onReload, onNavigate }: { job: JobSummary; onRelo
             <button className="button primary" onClick={() => { setActionError(""); setRetryEditorOpen(true); }}><RotateCcw size={16} /> {t("调整后重新运行")}</button>
           </>}
         </div>
-        <details className="technical-details"><summary>{t("技术详情")} <ChevronDown size={15} /></summary><pre>{JSON.stringify(job, null, 2)}</pre></details>
+        <details className="technical-details"><summary>{t("技术详情")} <ChevronDown size={15} /></summary>
+          <button className="button ghost" disabled={loadingEvents} onClick={async () => {
+            setLoadingEvents(true);
+            try { setFullEvents(await api.jobEvents(job.id)); }
+            catch (error) { setActionError(errorMessage(error)); }
+            finally { setLoadingEvents(false); }
+          }}>{t(loadingEvents ? "正在读取完整轨迹…" : "加载完整执行轨迹")}</button>
+          <pre>{JSON.stringify(fullEvents ? { ...job, events: fullEvents } : job, null, 2)}</pre>
+        </details>
       </article>
       {retryEditorOpen && <RetryJobComposer job={job} onClose={() => setRetryEditorOpen(false)} onRetried={() => { setRetryEditorOpen(false); onReload(); }} />}
     </>
@@ -425,6 +435,9 @@ function modelTaskType(jobType: string): string {
 
 export function jobStatusMessage(job: JobSummary): string {
   if (job.status !== "failed") return job.message || t("任务正在处理。");
+  if (job.error?.includes("model is not supported when using Codex with a ChatGPT account")) {
+    return t("当前 ChatGPT/Codex 账号不支持所选模型。请点击“调整后重新运行”选择其他模型；原会话会保留。");
+  }
   if (job.error?.includes("Agent 没有生成") && job.error.includes("output/search-results.json")) {
     return t("模型线程已结束，但没有生成可导入的结果。按原设置重试会恢复原线程；也可以调整提示词或模型后重新运行。");
   }

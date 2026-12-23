@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { InterviewAudioStart, InterviewAudioStatus, InterviewConfig, InterviewGenerationRequest, InterviewPlaygroundRequest, InterviewPlaygroundResult, InterviewSession, InterviewWorkspace, KnowledgeDocument, SaveInterviewProfile, SaveKnowledgeDocument, InterviewProfile, TranscriptItem } from "./interview/types";
+import type { InterviewDesktop, InterviewScreenshot, DeliverySettings, PracticeQuestion, CodingWorkspace, SemanticStatus } from "./interview/types";
 import type {
   DashboardData,
   DiscoveredOpportunityPage,
@@ -29,6 +31,7 @@ import type {
 } from "./types";
 
 export const api = {
+  jobEvents: (jobId: string) => invoke<import("./types").JobEvent[]>("get_job_events", { jobId }),
   migration: () => invoke<MigrationReport>("get_migration_report"),
   discoveredOpportunities: (search = "", offset = 0, limit = 10, pendingOnly = true, category?: OpportunityCategory, shelvedOnly = false) =>
     invoke<DiscoveredOpportunityPage>("get_discovered_opportunities", { search: search || null, offset, limit, pendingOnly, category: category ?? null, shelvedOnly }),
@@ -134,3 +137,41 @@ export function errorMessage(error: unknown): string {
   }
   return raw || "发生未知错误";
 }
+
+export const interviewApi = {
+  workspace: () => invoke<InterviewWorkspace>("get_interview_workspace"),
+  saveProfile: (request: SaveInterviewProfile) => invoke<InterviewProfile>("save_interview_profile", { request }),
+  profileFromCv: () => invoke<SaveInterviewProfile>("interview_profile_from_cv"),
+  saveDocument: (request: SaveKnowledgeDocument) => invoke<KnowledgeDocument>("save_interview_document", { request }),
+  importDocument: (path: string, folder: string) => invoke<KnowledgeDocument>("import_interview_document", { request: { path, folder, title: null } }),
+  createSession: (config: InterviewConfig) => invoke<InterviewSession>("create_interview_session", { config }),
+  session: (sessionId: string) => invoke<InterviewSession>("get_interview_session", { sessionId }),
+  appendTranscript: (sessionId: string, role: TranscriptItem["role"], text: string, source: TranscriptItem["source"]) =>
+    invoke<InterviewSession>("append_interview_transcript", { request: { sessionId, role, text, source } }),
+  endSession: (sessionId: string) => invoke<InterviewSession>("end_interview_session", { sessionId }),
+  generate: (request: InterviewGenerationRequest, requestId: string) => invoke<InterviewSession>("generate_interview_response", { request, requestId }),
+  cancel: (sessionId: string) => invoke<void>("cancel_interview_response", { sessionId }),
+  runPlayground: (request: InterviewPlaygroundRequest, requestId: string) => invoke<InterviewPlaygroundResult>("run_interview_playground", { request, requestId }),
+  cancelPlayground: (requestId: string) => invoke<void>("cancel_interview_playground", { requestId }),
+  settings: (sessionId: string, autoAnswer: boolean, pauseMs: number, assistance: boolean) => invoke<InterviewSession>("update_interview_settings", { sessionId, autoAnswer, pauseMs, assistance }),
+  audioStatus: () => invoke<InterviewAudioStatus>("get_interview_audio_status"),
+  startAudio: (request: InterviewAudioStart) => invoke<InterviewAudioStatus>("start_interview_audio", { request }),
+  stopAudio: () => invoke<InterviewAudioStatus>("stop_interview_audio"),
+  startAudioTest: (request: InterviewAudioStart) => invoke<InterviewAudioStatus>("start_interview_audio_test", { request }),
+  stopAudioTest: () => invoke<InterviewAudioStatus>("stop_interview_audio_test"),
+  screenshot: (sessionId: string) => invoke<InterviewScreenshot>("capture_interview_screenshot", { sessionId }),
+  pendingScreenshot: (sessionId: string) => invoke<InterviewScreenshot>("get_interview_screenshot", { sessionId }),
+  clearScreenshot: (sessionId: string, revision: number) => invoke<InterviewScreenshot>("clear_interview_screenshot", { sessionId, revision }),
+  exportSession: (sessionId: string) => invoke<string>("export_interview_session", { sessionId }),
+  overlay: (sessionId: string) => invoke<void>("open_interview_overlay", { sessionId }),
+  desktop: () => invoke<InterviewDesktop>("get_interview_desktop"),
+  activateDesktop: (sessionId: string) => invoke<InterviewDesktop>("activate_interview_desktop", { sessionId }),
+  saveDesktop: (preferences: InterviewDesktop) => invoke<InterviewDesktop>("update_interview_desktop", { preferences }),
+  delivery: (sessionId: string, settings: DeliverySettings) => invoke<InterviewSession>("update_interview_delivery", { sessionId, settings }),
+  questions: () => invoke<PracticeQuestion[]>("get_interview_questions"),
+  saveQuestion: (question: PracticeQuestion) => invoke<PracticeQuestion>("save_interview_question", { question }),
+  coding: (sessionId: string, coding: Pick<CodingWorkspace,"problem"|"language"|"code"|"testCases">) => invoke<InterviewSession>("update_interview_coding", { sessionId, coding }),
+  semanticStatus: () => invoke<SemanticStatus>("get_interview_semantic_status"),
+  indexKnowledge: () => invoke<SemanticStatus>("index_interview_knowledge"),
+  exportPdf: (sessionId: string, includeTranscript: boolean, includeSuggestions: boolean) => invoke<string>("export_interview_pdf", { request: { sessionId, includeTranscript, includeSuggestions } }),
+};

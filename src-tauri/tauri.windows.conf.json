@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/runtime/codex-win32": "resources/runtime/codex-win32",
+      "resources/runtime/typst.exe": "resources/runtime/typst.exe",
+      "resources/runtime/onnxruntime.dll": "resources/runtime/onnxruntime.dll"
+    }
+  }
+}

@@ -4,7 +4,7 @@ A map of the current implementation. Developer workflow and validation policy li
 
 ## System map
 
-Tauri 2 + React/TypeScript + Rust. SQLite holds application state; the resolved application data directory holds profiles, task workspaces, credentials and material versions. Codex, Typst, templates and the runtime application-agent skill are bundled resources.
+Tauri 2 + React/TypeScript + Rust. SQLite holds application state; the resolved application data directory holds profiles, task workspaces, credentials and material versions. The App bundles a platform-specific Codex package, Typst, templates and the runtime application-agent skill. The CLI, code-mode host, exec server and platform tools come from one verified archive per target. Task launch checks the required helpers before invoking tools.
 
 ```text
 React page/component
@@ -39,11 +39,12 @@ Rust paths below are relative to `src-tauri/src/`.
 | Cover Letter | `cover_letter.rs`, `src-tauri/resources/templates/cover-letter.typ` | Editable text, Typst data and PDF rendering; versioning remains in materials |
 | Scheduler | `scheduler.rs`, `src/pages/AutomationPage.tsx` | Enqueue/retry, active-job deduplication, concurrency, leases/timeouts, progress/checkpoints and dispatch; not business-result schemas |
 | Codex/providers | `codex.rs`, `providers.rs`, `paths.rs` | Bundled App Server lifecycle, login/model discovery, Responses provider configuration and execution |
+| Interview workspace | `src/interview/`, `interview.rs`, `interview/`, `interview_commands.rs`, `interview_audio.rs`, `interview_desktop.rs` | Profile/knowledge/question snapshots, local hybrid retrieval, Manual/Auto/Smart answers, coding/Mock/reviews, PDF export, audio and floating-window controls; [handoff](features/interview-workspace.md) |
 | SQLite/startup | `db.rs`, `migration.rs`, `paths.rs`, `src-tauri/migrations/` | Queries/transactions, legacy compatibility, backed-up migrations and path resolution; inspect registered migrations for current version |
 | Gmail/secrets | `gmail.rs`, `secrets.rs`; settings/draft panels | Desktop OAuth, private credentials, approval-bound MIME attachments and remote draft creation |
-| Packaging/updates | `script/build_and_run.sh`, `src-tauri/tauri.conf.json`, `src/updates/`, `.github/workflows/release.yml` | Local build/run/install modes, signed update flow, platform packaging and release metadata |
+| Packaging/updates | `script/build_and_run.sh`, `script/build_desktop.mjs`, `src-tauri/tauri.conf.json`, `src/updates/`, `.github/workflows/release.yml` | Local build/run/install modes, bundled library signing, signed update flow, platform packaging and release metadata |
 
-Bundled files are under `src-tauri/resources/`: `runtime/` for executables/licenses, `templates/` for documents, and `skills/` for runtime agent behavior.
+Bundled files are under `src-tauri/resources/`: `runtime/` for executables/licenses, `templates/` for documents, and `skills/` for runtime agent behavior. The shared Tauri resource map includes common assets; automatic platform configs select native tools only. macOS includes ONNX once in `Contents/Frameworks`. Shipped resource inventory checks live in `script/verify_bundle_resources.mjs`. The supplemental macOS `Info.plist` leaves version fields to Tauri; launch verification compares the final bundle version with the project config.
 
 ## Change Routing
 
@@ -85,11 +86,21 @@ Manual and Agent revisions go through `materials.rs`; revisions check the truste
 
 ### Model catalog
 
-Migration 16 adds GPT-6.1 Sol, GPT-6 Astra, GPT-6 Sol and GPT-6 Luna without changing saved task defaults. The settings refresh action queries the bundled Codex `model/list` and updates names/capabilities/reasoning levels through `db::sync_codex_models`; it does not disable old models or rewrite historical jobs. ChatGPT/Codex reasoning options come from the runtime, while Responses relay options use API-compatible levels (without Codex-only Ultra). Model access still depends on the account/service.
+Migration 19 adds GPT-6.3 Astra alongside the models seeded in migrations 8 and 16. It preserves defaults, disabled entries and history. The settings refresh action collects all pages of Codex `model/list` before calling `db::sync_codex_models`. On successful refresh, nonempty catalogs disable absent models and replace only unavailable defaults, preserving workload tiers. Explicit server model rejections disable that built-in ChatGPT/Codex model; cached catalog entries cannot undo the rejection. Relay models and historical jobs remain independent. Failed jobs whose model remains unavailable require an explicit replacement; a revalidated model can retry unchanged. Both keep their thread when the provider stays the same. ChatGPT/Codex reasoning options come from the runtime, while Responses relay options use API-compatible levels (without Codex-only Ultra). Model access still depends on the account/service.
+
+The built-in ChatGPT route shares one App Server connection across login, account reads and jobs; successful login invalidates that cached connection. An exact model-access rejection reconnects once with the original model and persisted thread before disabling a model. Relay account connections remain separate. This avoids persisting an unavailable-model decision from an old OAuth session.
 
 ### Interface language and theme
 
 `uiPreferences.ts` owns device-local Chinese/English and light/dark preferences (`careeros-locale`, `careeros-theme`). `InterfacePreferences` exposes the same controls in the shell, settings and onboarding. Switching updates React subscribers without remounting forms; it does not change material language, source content or Agent requests. Explicit UI text uses `src/i18n/` catalogues; research facts, mail/CV bodies and unknown diagnostic text retain their original language. `themes.css` layers the light palette and adaptive icon surfaces over the existing dark styles. `public/theme-init.js` applies the stored palette before rendering without relaxing CSP.
+
+### Interview workspace
+
+The `#/interview` routes use a separate interview domain, with candidate profiles, enabled/folder-scoped knowledge and practice questions frozen when a session starts. Local multilingual MiniLM embeddings and English/CJK lexical ranking supply bounded passages with visible provenance. Content-addressed vectors preserve historical source snapshots. Actual candidate speech/code and AI suggestions are separate; reviews evaluate the actual transcript and candidate code. Migrations 17–18 add interview-owned storage and backward-compatible session fields.
+
+`interview_commands.rs` coordinates cancellable streaming turns and pre-session Playground trials through `CodexManager::complete_text`, and centrally debounces automatic answers. `interview/smart.rs` owns model-based answer/wait/skip decisions, continuation revisions and manual fallback; `interview/practice.rs` owns question banks and coding source hashes. Interview model turns are ephemeral/read-only and disable shell, web search, agent delegation and automatic skill instructions. This path reuses provider connections, not the application scheduler or material-publication workflow.
+
+On macOS 13+, `interview_audio.rs` owns the bundled Swift helper for separate system/microphone capture and Apple Speech. Completed segments persist before events and answer scheduling. `interview_desktop.rs` owns global shortcuts and the single floating window; only the main workspace changes its session target. `interview/report.rs` exports private, atomically published Typst PDFs. Audio starts only on request, and capture/permission failures remain visible. See the [interview handoff](features/interview-workspace.md) for runtime resources, contracts and verification limits.
 
 ### Gmail drafts
 
@@ -104,6 +115,7 @@ Settings imports the OAuth client and connects Gmail. Draft creation requires th
 | `database/careeros.sqlite3` | Native state plus retained legacy tables; current task views use `native_jobs` |
 | `profile/`, `generated/` | Source profiles/preferences and target-owned material versions |
 | `workspaces/` | Task snapshots, output and resumable evidence |
+| `interview/`, `interviews/` | Immutable source copies/temporary captures under `interview/`; isolated model workspace and Markdown/PDF exports under `interviews/`; records and vectors live in interview-owned SQLite tables |
 | `codex/` | App-specific Codex home/runtime skill; `auth.json` may hold OAuth credentials |
 | `codex/providers/` | Generated non-secret provider configuration/model catalogs; `codex.rs` applies configuration to App Server |
 | `credentials/secrets.json` | Provider/Gmail secrets; atomic writes, Unix directory/file modes 0700/0600 or Windows current-user-only ACL |
@@ -114,3 +126,5 @@ Provider API keys stay outside SQLite/config snapshots and are passed only to th
 Migrations are additive/versioned with compatibility defaults and pre-migration backups, including WAL-aware SQLite backup. Preserve legacy readability, artifact ownership, snapshot/base-hash checks and atomic publication. Implemented safeguards and their tests are authoritative; developer safety/validation rules are centralized in [AGENTS.md](../AGENTS.md).
 
 Migration 15 reconciles the historical local Postdoc migrations 12–14 with the remote Internship migration 12. Initialization recognizes both recorded v12 names, preserves their ledger entries and adds missing structures; upgrading does not reset contact state, material pointers or source evidence.
+
+Migration 17 adds interview profiles, documents/chunks and sessions with immutable profile/knowledge snapshots. Migration 18 adds content-addressed embeddings, custom questions and desktop preferences; missing session JSON fields retain explicit defaults. Both use the existing pre-migration backup safeguards and preserve application/model/contact state.

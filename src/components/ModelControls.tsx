@@ -95,6 +95,7 @@ export function ModelControls({
               : levels.includes("high") ? "high" : levels[0] || "medium",
           });
         }}>
+          {current.modelId && !selectedModel && <option value={current.modelId} disabled>{t("原模型不可用，请重新选择")} ({current.modelId})</option>}
           {models.map((model) => <option value={model.id} key={model.id}>{modelDisplayLabel(currentProvider?.id ?? current.providerId,model.displayName)}</option>)}
         </select>
       </label>

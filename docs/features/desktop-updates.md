@@ -15,6 +15,7 @@ This subsystem checks the public CareerOS GitHub Release channel, presents relea
 | Entry point | `src/updates/UpdateManager.tsx`; update card in `src/pages/SettingsPage.tsx` | Startup/hourly/manual checks, prompt state, progress, skip/retry actions |
 | Native boundary | `src-tauri/src/lib.rs`; `src-tauri/capabilities/default.json`; `src-tauri/tauri.conf.json` | Register updater/process plugins, grant narrow permissions, pin endpoint and public key |
 | Release integration | `src-tauri/tauri.updater.conf.json`; `.github/workflows/release.yml` | Enable updater artifacts only for release builds, sign them, publish `latest.json` |
+| Packaged resources | `src-tauri/tauri.conf.json`; `src-tauri/tauri.{macos,windows,linux}.conf.json`; `script/verify_bundle_resources.mjs` | Share model/templates/licenses, select only native executables and verify the shipped inventory |
 
 ## Runtime Flow
 
@@ -61,6 +62,9 @@ This subsystem checks the public CareerOS GitHub Release channel, presents relea
 - Native registration: `cargo test --manifest-path src-tauri/Cargo.toml --locked`.
 - macOS application: `npm run desktop:verify`.
 - Release channel: tagged GitHub Actions build must verify the DMG/NSIS install and publish a parseable `latest.json` whose signatures match the uploaded artifacts.
+- Interview runtime: tagged macOS/Windows builds prepare the pinned local model and ONNX runtime before bundling, then check those files in the shipped payload.
+- Codex packaging uses `script/codex-runtime.json` for the version, platform archive hashes and per-file hashes. Run `python3 script/prepare_codex_host.py` before direct native tests on Apple Silicon, or `python script/prepare_codex_host.py` on Windows x64. Local desktop builds and CI run it automatically. When upgrading, update the manifest and third-party notices together. Verify the packaged CLI version and helper launches on each target.
+- Packaging inventory: macOS launch verification and Windows fresh-install checks reject foreign/extra runtime files and require Codex's companion, model support files, templates, skills and licenses. macOS ships ONNX only in `Contents/Frameworks`, where the semantic loader already looks first. Tauri merges the shared resource map with its automatic platform config; keep executable/library entries out of the shared map. Local cross-platform source binaries are preserved.
 
 ## Common Change Routes
 

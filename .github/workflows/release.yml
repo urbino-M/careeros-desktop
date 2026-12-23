@@ -10,7 +10,7 @@ on:
       version:
         description: Version to build without publishing a Release
         required: true
-        default: "0.1.6"
+        default: "0.1.8"
 
 permissions:
   contents: read
@@ -22,10 +22,6 @@ concurrency:
 env:
   NODE_VERSION: "22"
   PNPM_VERSION: "11.19.0"
-  CODEX_VERSION: "0.162.1"
-  CODEX_MACOS_ARCHIVE_SHA256: "b293a0fcdd871900a44c0a4f40a1aa401b31e02854f790ebdb8bd5d1177fd1fe"
-  CODEX_MACOS_BINARY_SHA256: "74c6a6d263f40d65f99c27a815275f5b4ed0bcc2baecc396b4cf3255498bdfc0"
-  CODEX_WINDOWS_BINARY_SHA256: "dd13bdb162a184fa04039488b234a8258ef9b76f84e926c505d5742b19249a6a"
   TYPST_VERSION: "0.15.1"
   TYPST_MACOS_ARCHIVE_SHA256: "48f62ed034aa3a7978309579ac6ca00045e2ef0da73114e8af27cfd8e74dc05a"
   TYPST_MACOS_BINARY_SHA256: "7c4a136b377f3689400afe37b4f0fe3528d50faaa55cbb1106ac8a128f86ba1a"
@@ -86,6 +82,10 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Restore Rust build cache
@@ -106,17 +106,8 @@ jobs:
           download_dir="$(mktemp -d "$RUNNER_TEMP/careeros-runtime.XXXXXX")"
           trap 'rm -rf "$download_dir"' EXIT
 
-          codex_archive="$download_dir/codex.tar.gz"
-          curl -fL --retry 3 \
-            "https://github.com/openai/codex/releases/download/rust-v$CODEX_VERSION/codex-aarch64-apple-darwin.tar.gz" \
-            -o "$codex_archive"
-          echo "$CODEX_MACOS_ARCHIVE_SHA256  $codex_archive" | shasum -a 256 -c -
-          mkdir "$download_dir/codex"
-          tar -xzf "$codex_archive" -C "$download_dir/codex"
-          codex_binary="$(find "$download_dir/codex" -type f \( -name codex -o -name codex-aarch64-apple-darwin \) -print -quit)"
-          [[ -n "$codex_binary" ]]
-          install -m 755 "$codex_binary" "$runtime_dir/codex"
-          echo "$CODEX_MACOS_BINARY_SHA256  $runtime_dir/codex" | shasum -a 256 -c -
+          python3 script/prepare_codex_host.py
+          python3 script/prepare_interview_runtime.py
 
           typst_archive="$download_dir/typst.tar.xz"
           curl -fL --retry 3 \
@@ -147,8 +138,10 @@ jobs:
             echo "TAURI_SIGNING_PRIVATE_KEY is required to publish verifiable updates." >&2
             exit 1
           fi
-          pnpm tauri build --bundles app,dmg --config src-tauri/tauri.updater.conf.json
+          pnpm run desktop:build --bundles app,dmg --config src-tauri/tauri.updater.conf.json
           codesign --verify --deep --strict --verbose=4 src-tauri/target/release/bundle/macos/CareerOS.app
+          test -f src-tauri/target/release/bundle/macos/CareerOS.app/Contents/Frameworks/libonnxruntime.1.23.2.dylib
+          test -f src-tauri/target/release/bundle/macos/CareerOS.app/Contents/Resources/resources/runtime/interview-semantic/model_optimized.onnx
           hdiutil verify "src-tauri/target/release/bundle/dmg/CareerOS_${{ needs.metadata.outputs.version }}_aarch64.dmg"
           test -f src-tauri/target/release/bundle/macos/CareerOS.app.tar.gz
           test -f src-tauri/target/release/bundle/macos/CareerOS.app.tar.gz.sig
@@ -187,6 +180,10 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Restore Rust build cache
@@ -212,18 +209,11 @@ jobs:
           $runtimeDir = Join-Path $env:GITHUB_WORKSPACE "src-tauri/resources/runtime"
           $downloadDir = Join-Path $env:RUNNER_TEMP "careeros-runtime"
           New-Item -ItemType Directory -Force -Path $downloadDir | Out-Null
-          foreach ($name in @("codex", "typst", "codex.exe", "typst.exe")) {
-            $path = Join-Path $runtimeDir $name
-            if (Test-Path -LiteralPath $path) {
-              Remove-Item -LiteralPath $path -Force
-            }
-          }
-
-          $codexExe = Join-Path $runtimeDir "codex.exe"
-          $codexUrl = "https://github.com/openai/codex/releases/download/rust-v$env:CODEX_VERSION/codex-x86_64-pc-windows-msvc.exe"
-          & curl.exe -fL --retry 3 $codexUrl -o $codexExe
-          if ($LASTEXITCODE -ne 0) { throw "Codex download failed with exit code $LASTEXITCODE" }
-          Assert-Sha256 $codexExe $env:CODEX_WINDOWS_BINARY_SHA256
+          python script/prepare_codex_host.py
+          if ($LASTEXITCODE -ne 0) { throw "Codex package preparation failed" }
+          python script/prepare_interview_runtime.py
+          if ($LASTEXITCODE -ne 0) { throw "Interview runtime preparation failed" }
+          $codexExe = Join-Path $runtimeDir "codex-win32/bin/codex.exe"
 
           $typstArchive = Join-Path $downloadDir "typst.zip"
           $typstUrl = "https://github.com/typst/typst/releases/download/v$env:TYPST_VERSION/typst-x86_64-pc-windows-msvc.zip"
@@ -259,7 +249,7 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
             throw "TAURI_SIGNING_PRIVATE_KEY is required to publish verifiable updates."
           }
-          pnpm tauri build --bundles nsis --config src-tauri/tauri.updater.conf.json
+          pnpm run desktop:build --bundles nsis --config src-tauri/tauri.updater.conf.json
           if ($LASTEXITCODE -ne 0) { throw "Tauri build failed with exit code $LASTEXITCODE" }
 
       - name: Verify installer and fresh-install launch
@@ -284,18 +274,20 @@ jobs:
             throw "NSIS silent install failed with exit code $($install.ExitCode)"
           }
 
+          node script/verify_bundle_resources.mjs $installRoot win32
+          if ($LASTEXITCODE -ne 0) { throw "Installed runtime resource verification failed" }
+
           $appExe = Join-Path $installRoot "CareerOS.exe"
-          $codexExe = Join-Path $installRoot "resources/runtime/codex.exe"
           $typstExe = Join-Path $installRoot "resources/runtime/typst.exe"
+          $interviewModel = Join-Path $installRoot "resources/runtime/interview-semantic/model_optimized.onnx"
+          $onnxRuntime = Join-Path $installRoot "resources/runtime/onnxruntime.dll"
           $cvTemplate = Join-Path $installRoot "resources/templates/cv.typ"
           $agentSkill = Join-Path $installRoot "resources/skills/postdoc-application-agent/SKILL.md"
-          foreach ($path in @($appExe, $codexExe, $typstExe, $cvTemplate, $agentSkill)) {
+          foreach ($path in @($appExe, $typstExe, $interviewModel, $onnxRuntime, $cvTemplate, $agentSkill)) {
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
               throw "Installed payload is missing: $path"
             }
           }
-          & $codexExe --version
-          if ($LASTEXITCODE -ne 0) { throw "Installed codex.exe failed with exit code $LASTEXITCODE" }
           & $typstExe --version
           if ($LASTEXITCODE -ne 0) { throw "Installed typst.exe failed with exit code $LASTEXITCODE" }
 
@@ -371,13 +363,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          notes_file="docs/releases/$GITHUB_REF_NAME.md"
+          notes=(--generate-notes)
+          if [[ -f "$notes_file" ]]; then
+            notes=(--notes-file "$notes_file")
+          fi
           assets=(release-assets/*.dmg release-assets/*.app.tar.gz release-assets/*.app.tar.gz.sig release-assets/*.exe release-assets/*.exe.sig release-assets/SHA256SUMS.txt release-assets/LICENSE release-assets/THIRD_PARTY_NOTICES.md)
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
               --verify-tag \
-              --generate-notes \
+              "${notes[@]}" \
               --title "CareerOS $GITHUB_REF_NAME" \
               --repo "$GITHUB_REPOSITORY"
           fi

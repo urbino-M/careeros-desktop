@@ -1,0 +1,29 @@
+{
+  "version": "0.180.0",
+  "targets": {
+    "darwin": {
+      "target": "aarch64-apple-darwin",
+      "archiveSha256": "5f97f7d00c22de7823bfd2da5561a0f76c444749b7b0917fd6ffaa33831934b1",
+      "files": {
+        "bin/codex": "80203a1d83c9e8ec14ae4089f33adc3cd0d9df1007498cb129f14b2fe811316c",
+        "bin/codex-code-mode-host": "00038cc642d3e9ffe1d0418f984aa3c2947639db734116958d767293149fecad",
+        "bin/codex-exec-server": "c5f609284de26e22f5bd89af8e56a0cb5c5060fc3f4683471e5f69803a1e3989",
+        "codex-package.json": "a369f1929afa6d4c44e83251a293b454a3f974495db788071ff39eee18a3945e",
+        "codex-path/rg": "0ae3c100a34a2038f67ea4d9d28c7a4c545b35f64f3d3cb7446398b5dc1c7d71"
+      }
+    },
+    "win32": {
+      "target": "x86_64-pc-windows-msvc",
+      "archiveSha256": "d2a45511115ca306fe7827d55e202af3ac25a200962a6ac4cdbb35a621dcfa8b",
+      "files": {
+        "bin/codex-code-mode-host.exe": "117cfe4509a3f0510c40962d47e8032203caf97e3406a9d516306e92118e8936",
+        "bin/codex-exec-server.exe": "967a30b8c39b06985e5b2526dc14f6b2f4c53570bfb7f2cda7e100798ff74734",
+        "bin/codex.exe": "1ced3037c27ab68bd7e53e7ef5801293fea743ec7474b6318d2788c8d0bbf9a2",
+        "codex-package.json": "ff5afc052235091afe18e9fdac0c7b276d6ccb4a130c4eff73563749432ccbc2",
+        "codex-path/rg.exe": "a140ac0ec5346e6aa59e13bdb09f001237632bafcede54c13b885e08efcecf64",
+        "codex-resources/codex-command-runner.exe": "5433b855171d9ee40a76636640fb85a8f036617b63326abfee1a0ad0278a8039",
+        "codex-resources/codex-windows-sandbox-setup.exe": "21a047337c2225f5918a37814502984e69df983a3882f740da3787b9a381ca5d"
+      }
+    }
+  }
+}

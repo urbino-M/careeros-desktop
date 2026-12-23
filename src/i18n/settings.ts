@@ -1,7 +1,9 @@
 export const settingsMessages: Record<string, string> = {
+  "原模型不可用，请重新选择": "Previous model unavailable; select another",
+
   "刷新可用模型": "Refresh available models",
   "正在刷新模型…": "Refreshing models…",
-  "模型列表已更新；原任务默认设置保持不变。": "Models updated; saved task defaults are unchanged.",
+  "模型列表已更新；不可用的默认模型已替换，其他设置保留。": "Models updated; unavailable defaults replaced, other settings preserved.",
 
   "等待 Google 授权": "Waiting for Google authorization",
   "账号已核验": "Account verified",

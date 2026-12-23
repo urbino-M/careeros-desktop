@@ -1,0 +1,14 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/runtime/codex-darwin": "resources/runtime/codex-darwin",
+      "resources/runtime/typst": "resources/runtime/typst",
+      "resources/runtime/careeros-interview-audio": "resources/runtime/careeros-interview-audio"
+    },
+    "macOS": {
+      "frameworks": [
+        "resources/runtime/libonnxruntime.1.23.2.dylib"
+      ]
+    }
+  }
+}

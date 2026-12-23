@@ -3,6 +3,7 @@ import {
   BriefcaseBusiness,
   Home,
   Settings,
+  Mic2,
 } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { AppRoute, CareerSystem } from "../types";
@@ -31,6 +32,7 @@ export function Shell({
   const navItems: Array<{ label: string; icon: typeof Home; route: AppRoute }> = [
     { label: "仪表盘", icon: Home, route: { page: "dashboard" } },
     { label: "Agent 运行中心", icon: Bot, route: { page: "automation" } },
+    { label: "面试工作台", icon: Mic2, route: { page: "interview" } },
     { label: "设置", icon: Settings, route: { page: "settings" } },
   ];
   const applicationItems: Array<{
@@ -62,7 +64,7 @@ export function Shell({
 
         <nav className="primary-nav" aria-label={t("主导航")}>
           <div className="nav-heading">{t("工作台")}</div>
-          {navItems.slice(0, 2).map((item) => (
+          {navItems.slice(0, 3).map((item) => (
             <NavButton key={item.label} {...item} active={isActive(route, item.route)} onNavigate={onNavigate} />
           ))}
           <div className="nav-heading">{t("申请")}</div>
@@ -77,7 +79,7 @@ export function Shell({
             />
           ))}
           <div className="nav-heading">{t("系统")}</div>
-          <NavButton {...navItems[2]} active={isActive(route, navItems[2].route)} onNavigate={onNavigate} />
+          <NavButton {...navItems[3]} active={isActive(route, navItems[3].route)} onNavigate={onNavigate} />
         </nav>
 
         <div className="sidebar-footer">

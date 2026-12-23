@@ -11,7 +11,63 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
+
+pub struct TextCompletionRequest {
+    pub prompt: String,
+    pub workspace: PathBuf,
+    pub provider_id: String,
+    pub model: String,
+    pub reasoning: String,
+    pub image_url: Option<String>,
+}
+
+#[derive(Default)]
+struct CompletionText {
+    order: Vec<String>,
+    items: HashMap<String, String>,
+    final_text: Option<String>,
+}
+
+impl CompletionText {
+    fn observe(&mut self, event: &Value) -> Option<String> {
+        let method = event["method"].as_str()?;
+        let params = &event["params"];
+        if method == "item/agentMessage/delta" {
+            let id = params["itemId"].as_str()?.to_owned();
+            let delta = params["delta"].as_str()?.to_owned();
+            if !self.items.contains_key(&id) { self.order.push(id.clone()); }
+            self.items.entry(id).or_default().push_str(&delta);
+            return Some(delta);
+        }
+        if method == "item/completed" && params["item"]["type"] == "agentMessage" {
+            let item = &params["item"];
+            let id = item["id"].as_str()?.to_owned();
+            let text = item["text"].as_str()?.to_owned();
+            if !self.items.contains_key(&id) { self.order.push(id.clone()); }
+            self.items.insert(id, text.clone());
+            if item["phase"] == "final_answer" { self.final_text = Some(text); }
+        }
+        None
+    }
+
+    fn finish(self, event: &Value) -> Result<String> {
+        let turn = &event["params"]["turn"];
+        if turn["status"].as_str() != Some("completed") {
+            bail!("{}", turn["error"]["message"].as_str().unwrap_or("模型回答未完成，请重试"));
+        }
+        let final_message = turn["items"].as_array().and_then(|items| {
+            items.iter().rev().find(|i| i["type"] == "agentMessage" && i["phase"] == "final_answer")
+                .or_else(|| items.iter().rev().find(|i| i["type"] == "agentMessage"))
+                .and_then(|i| i["text"].as_str()).map(str::to_owned)
+        });
+        let text = final_message.or(self.final_text).unwrap_or_else(|| {
+            self.order.iter().filter_map(|id| self.items.get(id)).cloned().collect::<Vec<_>>().join("\n\n")
+        });
+        if text.trim().is_empty() { bail!("模型没有返回回答内容，请检查模型连接后重试"); }
+        Ok(text)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CodexTaskRequest {
@@ -61,7 +117,13 @@ impl CodexManager {
         provider_id: &str,
         account_id: Option<&str>,
     ) -> Result<Arc<CodexClient>> {
-        let client_key = format!("{}:{}", provider_id, account_id.unwrap_or("default"));
+        // The built-in route has one OAuth credential store. Login, account
+        // reads and jobs must not keep independent snapshots of that account.
+        let client_key = if provider_id == "openai" {
+            "openai:active".to_owned()
+        } else {
+            format!("{}:{}", provider_id, account_id.unwrap_or("default"))
+        };
         let mut guard = self.clients.lock().await;
         if let Some(client) = guard.get(&client_key) {
             return Ok(client.clone());
@@ -101,7 +163,7 @@ impl CodexManager {
     }
 
     pub async fn model_list(&self) -> Result<Value> {
-        self.openai_client().await?.request("model/list", json!({})).await
+        self.openai_client().await?.model_catalog().await
     }
 
     pub async fn start_chatgpt_login(&self) -> Result<Value> {
@@ -144,6 +206,7 @@ impl CodexManager {
             if completion_seen || !receiver_was_saved {
                 let account = client.request("account/read", json!({})).await?;
                 if account_is_chatgpt(&account) {
+                    self.invalidate_provider("openai").await;
                     return Ok(account);
                 }
             }
@@ -170,6 +233,7 @@ impl CodexManager {
                     } else if method == "account/updated" && completion_seen {
                         let account = client.request("account/read", json!({})).await?;
                         if account_is_chatgpt(&account) {
+                            self.invalidate_provider("openai").await;
                             return Ok(account);
                         }
                     }
@@ -188,10 +252,40 @@ impl CodexManager {
         checkpoints: Option<mpsc::UnboundedSender<CodexTaskCheckpoint>>,
         activities: Option<mpsc::UnboundedSender<String>>,
     ) -> Result<CodexTaskResult> {
+        let model = request.model.clone();
+        let provider = request.provider_id.clone();
+        let mut request = request;
+        let mut result = self.run_task_inner(&mut request, checkpoints.clone(), activities.clone()).await;
+        if provider == "openai" && result.as_ref().err()
+            .is_some_and(|error| chatgpt_model_rejected(&format!("{error:#}"), &model)) {
+            // A long-lived App Server may still hold pre-login credentials or
+            // model state. Reconnect once with the same model and saved thread
+            // before treating this as a genuine account/model restriction.
+            self.invalidate_provider("openai").await;
+            if let Some(sender) = &activities {
+                let _ = sender.send("正在刷新登录连接，使用原模型和原会话再验证一次".into());
+            }
+            result = self.run_task_inner(&mut request, checkpoints, activities).await;
+        }
+        if let Err(error) = &result {
+            if provider == "openai" && chatgpt_model_rejected(&format!("{error:#}"), &model) {
+                db::reject_codex_model(&self.paths.database, &model)?;
+                bail!("ChatGPT/Codex 当前不支持模型 {model}。该模型已停止用于新任务，请在“调整后重新运行”中选择其他模型；同一服务商会保留原会话。原始原因：{error:#}");
+            }
+        }
+        result
+    }
+
+    async fn run_task_inner(
+        &self, request: &mut CodexTaskRequest,
+        checkpoints: Option<mpsc::UnboundedSender<CodexTaskCheckpoint>>,
+        activities: Option<mpsc::UnboundedSender<String>>,
+    ) -> Result<CodexTaskResult> {
+        ensure_codex_task_runtime(&locate_codex_binary(&self.paths)?)?;
         let client = self
             .client_for_provider(&request.provider_id, request.account_id.as_deref())
             .await?;
-        let thread_id = if let Some(thread_id) = request.thread_id {
+        let thread_id = if let Some(thread_id) = request.thread_id.clone() {
             let _ = client
                 .request(
                     "thread/resume",
@@ -222,6 +316,9 @@ impl CodexManager {
                 .context("Codex 没有返回 thread_id")?
         };
 
+        // Keep the created thread even when turn/start or its first event
+        // fails, so reconnecting never discards the user's accumulated context.
+        request.thread_id = Some(thread_id.clone());
         if let Some(sender) = &checkpoints {
             let _ = sender.send(CodexTaskCheckpoint {
                 thread_id: thread_id.clone(),
@@ -280,6 +377,7 @@ impl CodexManager {
                 continue;
             }
             if matches!(method, "turn/completed" | "turn/complete") {
+                validate_task_completion(&event)?;
                 return Ok(CodexTaskResult {
                     thread_id,
                     turn_id,
@@ -295,6 +393,99 @@ impl CodexManager {
                 bail!("Codex 任务失败：{event}")
             }
         }
+    }
+
+    /// Short, ephemeral text/vision turns for the interview workspace. This
+    /// deliberately does not use the application-agent job/shell workflow.
+    pub async fn complete_text(
+        &self,
+        request: TextCompletionRequest,
+        deltas: mpsc::UnboundedSender<String>,
+        mut cancellation: watch::Receiver<bool>,
+    ) -> Result<String> {
+        if *cancellation.borrow() { bail!("已停止生成"); }
+        let client = tokio::select! {
+            biased;
+            _ = cancellation.changed() => bail!("已停止生成"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(45),self.client_for_provider(&request.provider_id,None)) => result.context("模型连接启动超时")??,
+        };
+        if *cancellation.borrow() { bail!("已停止生成"); }
+        let started = completion_request(&client, "thread/start", json!({
+            "cwd": request.workspace, "model": request.model,
+            "modelProvider": request.provider_id, "approvalPolicy": "never",
+            "sandbox": "read-only", "ephemeral": true,
+            "baseInstructions": "You are a text-only interview coach inside CareerOS. Answer only using the supplied conversation and source material. Never use tools, execute commands, read local files, browse, or perform external actions. Return only the requested answer; no process commentary.",
+            "config": {
+                "web_search": "disabled",
+                "developer_instructions": "",
+                "project_doc_max_bytes": 0,
+                "skills": {"include_instructions": false, "bundled": {"enabled": false}},
+                "agents": {"enabled": false},
+                "tools": {"update_plan": {"enabled": false}, "experimental_request_user_input": {"enabled": false}},
+                "include_apps_instructions": false,
+                "include_collaboration_mode_instructions": false,
+                "features": {
+                    "shell_tool": false, "multi_agent": false, "multi_agent_v2": false,
+                    "apps": false, "plugins": false, "hooks": false,
+                    "skill_search": false, "skip_host_skill_discovery": true,
+                    "view_image": false, "image_generation": false,
+                    "goals": false, "sleep_tool": false
+                }
+            }
+        }), &mut cancellation).await?;
+        let thread_id = find_string(&started, &["thread", "id"]).context("模型没有返回回答线程")?;
+        let mut events = client.subscribe();
+        let mut input = vec![json!({"type":"text","text":request.prompt,"text_elements":[]})];
+        if let Some(image) = request.image_url { input.push(json!({"type":"image","url":image})); }
+        let mut params = json!({"threadId":thread_id,"input":input,"model":request.model});
+        if !request.reasoning.trim().is_empty() { params["effort"] = request.reasoning.into(); }
+        let turn = completion_request(&client,"turn/start",params,&mut cancellation).await;
+        let turn = match turn {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = client.request("thread/unsubscribe", json!({"threadId":thread_id})).await;
+                return Err(error);
+            }
+        };
+        let turn_id = find_string(&turn, &["turn","id"]);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+        let mut text = CompletionText::default();
+        let mut bytes = 0usize;
+        let result = loop {
+            if *cancellation.borrow() { break Err(anyhow::anyhow!("已停止生成")); }
+            tokio::select! {
+                biased;
+                _ = cancellation.changed() => break Err(anyhow::anyhow!("已停止生成")),
+                _ = tokio::time::sleep_until(deadline) => break Err(anyhow::anyhow!("生成回答超时，请重试或选择更快的模型")),
+                event = events.recv() => {
+                    let event = match event { Ok(e) => e, Err(_) => break Err(anyhow::anyhow!("回答事件流中断，请重试")) };
+                    if !event_mentions_thread(&event,&thread_id) { continue; }
+                    let method = event["method"].as_str().unwrap_or("");
+                    if let Some(delta) = text.observe(&event) {
+                        bytes += delta.len();
+                        if bytes > 128_000 { break Err(anyhow::anyhow!("回答超过长度上限，请缩小问题范围")); }
+                        let _ = deltas.send(delta);
+                    }
+                    if method == "turn/completed" { break text.finish(&event); }
+                    if method == "error" && find_key_bool(&event,"willRetry") == Some(true) { continue; }
+                    if method == "error" || method == "turn/failed" {
+                        break Err(anyhow::anyhow!("{}",find_key_string(&event,"message").unwrap_or_else(|| "模型回答失败，请检查连接".into())));
+                    }
+                    if method == "item/tool/call" {
+                        if let Some(id) = event.get("id") {
+                            let _ = client.respond_to_server_request(id,json!({"success":false,"contentItems":[{"type":"inputText","text":"Only answer the supplied interview question. Tools are unavailable."}]})).await;
+                        }
+                    }
+                }
+            }
+        };
+        if result.is_err() {
+            if let Some(turn_id) = turn_id {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5),client.request("turn/interrupt",json!({"threadId":thread_id,"turnId":turn_id}))).await;
+            }
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3),client.request("thread/unsubscribe",json!({"threadId":thread_id}))).await;
+        result
     }
 
     pub async fn compact_thread(
@@ -367,6 +558,15 @@ struct CodexClient {
     _child: Mutex<Child>,
 }
 
+async fn completion_request(client: &CodexClient, method: &str, params: Value, cancellation: &mut watch::Receiver<bool>) -> Result<Value> {
+    if *cancellation.borrow() { bail!("已停止生成"); }
+    tokio::select! {
+        biased;
+        _ = cancellation.changed() => bail!("已停止生成"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(45), client.request(method,params)) => result.context("模型请求启动超时")?,
+    }
+}
+
 impl CodexClient {
     async fn start(
         paths: &AppPaths,
@@ -375,6 +575,10 @@ impl CodexClient {
     ) -> Result<Self> {
         let binary = locate_codex_binary(paths)?;
         let mut command = Command::new(&binary);
+        let no_proxy = local_model_no_proxy(
+            std::env::var_os("NO_PROXY"),
+            std::env::var_os("no_proxy"),
+        );
         #[cfg(windows)]
         command.creation_flags(0x0800_0000);
         for value in config_overrides {
@@ -387,11 +591,16 @@ impl CodexClient {
         for value in ["features.apps=false", "features.unified_exec=false"] {
             command.arg("-c").arg(value);
         }
+        command.arg("app-server");
+        if provider_secret.is_some() {
+            command.args(["--forced-login-method", "api"]);
+        }
         command
-            .arg("app-server")
             .arg("--listen")
             .arg("stdio://")
             .env("CODEX_HOME", &paths.codex_home)
+            .env("NO_PROXY", &no_proxy)
+            .env("no_proxy", &no_proxy)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -447,6 +656,25 @@ impl CodexClient {
         Ok(())
     }
 
+    async fn model_catalog(&self) -> Result<Value> {
+        // Reconciliation disables absent models. Never publish a partial page.
+        let mut data = Vec::new();
+        let mut params = json!({"limit": 100, "includeHidden": false});
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let page = self.request("model/list", params.clone()).await?;
+            let rows = page["data"].as_array().context("Codex 模型列表格式不正确")?;
+            data.extend(rows.iter().cloned());
+            match page.get("nextCursor") {
+                None | Some(Value::Null) => return Ok(json!({"data": data, "nextCursor": null})),
+                Some(Value::String(cursor)) if !cursor.is_empty() && seen.insert(cursor.clone()) => {
+                    params["cursor"] = json!(cursor);
+                }
+                _ => bail!("Codex 模型列表分页异常，已保留原设置"),
+            }
+        }
+    }
+
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
@@ -487,12 +715,88 @@ impl CodexClient {
     }
 }
 
+fn local_model_no_proxy(upper: Option<std::ffi::OsString>, lower: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    let mut entries = std::ffi::OsString::new();
+    for value in [upper, lower].into_iter().flatten() {
+        if value.is_empty() { continue; }
+        if !entries.is_empty() { entries.push(","); }
+        entries.push(value);
+    }
+    if !entries.is_empty() { entries.push(","); }
+    entries.push("localhost,127.0.0.1,::1,[::1]");
+    entries
+}
+
+fn chatgpt_model_rejected(error: &str, model: &str) -> bool {
+    error.contains(&format!("'{model}'"))
+        && error.contains("model is not supported when using Codex with a ChatGPT account")
+}
+
+fn bundled_codex_package(runtime: &std::path::Path) -> Option<PathBuf> {
+    match std::env::consts::OS {
+        "macos" => Some(runtime.join("codex-darwin")),
+        "windows" => Some(runtime.join("codex-win32")),
+        _ => None,
+    }
+}
+
+fn ensure_codex_task_runtime(binary: &std::path::Path) -> Result<()> {
+    let directory = binary.parent().context("Codex 运行时目录无效")?;
+    let mut required = vec![runtime_binary(directory, "codex-code-mode-host")];
+    // External/legacy CLI overrides can have a different layout.
+    if let Some(root) = directory.parent().filter(|p| {
+        matches!(p.file_name().and_then(|s| s.to_str()), Some("codex-darwin" | "codex-win32"))
+    }) {
+        required.push(root.join("codex-package.json"));
+        required.push(runtime_binary(directory, "codex-exec-server"));
+        required.push(runtime_binary(&root.join("codex-path"), "rg"));
+        #[cfg(windows)]
+        for name in ["codex-command-runner", "codex-windows-sandbox-setup"] {
+            required.push(runtime_binary(&root.join("codex-resources"), name));
+        }
+    }
+    if let Some(missing) = required.iter().find(|p| !p.is_file()) {
+        bail!("Codex 工具运行时缺失：{}。当前安装包不完整，无法读取任务资料或保存结果；请安装包含配套运行器的新版本后重试，原任务会话保留。", missing.display());
+    }
+    Ok(())
+}
+
+fn validate_task_completion(event: &Value) -> Result<()> {
+    let turn = event.pointer("/params/turn").context("Codex 结束通知缺少回合状态，无法确认成功")?;
+    match turn.get("status").and_then(Value::as_str) {
+        Some("completed") => {},
+        Some("interrupted") | Some("cancelled") => bail!("cancelled"),
+        status => bail!("Codex 回合未成功结束（{}）：{}", status.unwrap_or("unknown"),
+            turn.pointer("/error/message").and_then(Value::as_str).unwrap_or("没有返回具体原因")),
+    }
+    // Capture infrastructure failures reported in a final answer rather than
+    // asking the model to re-save files it has no tools to create.
+    if let Some(items) = turn.get("items").and_then(Value::as_array) {
+        for item in items {
+            if item.get("type").and_then(Value::as_str) == Some("agentMessage") {
+                let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                if text.contains("codex-code-mode-host") && ["缺少", "missing", "No such file", "not found"].iter().any(|s|text.contains(s)) {
+                    bail!("Codex 工具运行时缺失（codex-code-mode-host）；无法读取资料或写入结果，请修复安装包后恢复原任务。");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn locate_codex_binary(paths: &AppPaths) -> Result<PathBuf> {
     if let Some(value) = std::env::var_os("CAREEROS_CODEX_BIN") {
         let path = PathBuf::from(value);
         if path.is_file() {
             return Ok(path);
         }
+    }
+    if let Some(package) = bundled_codex_package(&paths.runtime).filter(|p| p.is_dir()) {
+        let binary = runtime_binary(&package.join("bin"), "codex");
+        if !binary.is_file() {
+            bail!("内置 Codex 安装不完整，缺少 {}", binary.display());
+        }
+        return Ok(binary);
     }
     for path in [
         runtime_binary(&paths.runtime, "codex"),
@@ -627,6 +931,26 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn local_model_bypasses_proxy_without_dropping_existing_exclusions() {
+        let value = local_model_no_proxy(Some("internal.example".into()), Some(".example.org".into()));
+        assert_eq!(value, "internal.example,.example.org,localhost,127.0.0.1,::1,[::1]");
+        assert_eq!(local_model_no_proxy(None, None), "localhost,127.0.0.1,::1,[::1]");
+    }
+
+    #[test]
+    fn interview_stream_keeps_final_text_and_rejects_failed_partial_answers() {
+        let mut completion = CompletionText::default();
+        assert_eq!(completion.observe(&json!({"method":"item/agentMessage/delta","params":{"itemId":"answer","delta":"I built "}})),Some("I built ".into()));
+        completion.observe(&json!({"method":"item/agentMessage/delta","params":{"itemId":"answer","delta":"a pipeline."}}));
+        completion.observe(&json!({"method":"item/completed","params":{"item":{"type":"agentMessage","id":"answer","phase":"final_answer","text":"I built a pipeline."}}}));
+        assert_eq!(completion.finish(&json!({"params":{"turn":{"status":"completed","items":[]}}})).unwrap(),"I built a pipeline.");
+        let mut failed = CompletionText::default();
+        failed.observe(&json!({"method":"item/agentMessage/delta","params":{"itemId":"partial","delta":"This is incomplete"}}));
+        assert!(failed.finish(&json!({"params":{"turn":{"status":"failed","error":{"message":"Disconnected"}}}})).unwrap_err().to_string().contains("Disconnected"));
+        assert!(CompletionText::default().finish(&json!({"params":{"turn":{"status":"completed","items":[]}}})).is_err());
+    }
+
+    #[test]
     fn recognizes_chatgpt_account_read_result() {
         let account = json!({
             "account": {
@@ -700,7 +1024,8 @@ mod tests {
     #[tokio::test]
     async fn bundled_app_server_accepts_generated_provider_profile_and_catalog() -> Result<()> {
         let runtime = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/runtime");
-        if !runtime.join("codex").is_file() {
+        if !bundled_codex_package(&runtime).is_some_and(|p| p.is_dir())
+            && !runtime_binary(&runtime, "codex").is_file() {
             return Ok(())
         }
         let temp = TempDir::new()?;
@@ -739,8 +1064,206 @@ mod tests {
         )
         .await?;
         client.initialize().await?;
-        let models = client.request("model/list", json!({})).await?;
+        let models = client.model_catalog().await?;
         assert!(models.to_string().contains("gpt-test"));
         Ok(())
     }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[tokio::test]
+    async fn packaged_catalog_contains_astra_and_legacy_models_offline() -> Result<()> {
+        let runtime = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/runtime");
+        let package = bundled_codex_package(&runtime).unwrap();
+        let temp = TempDir::new()?;
+        let root = temp.path().to_path_buf();
+        let paths = AppPaths {
+            database: root.join("database/test.sqlite3"), generated: root.join("generated"),
+            profile: root.join("profile"), workspaces: root.join("workspaces"),
+            codex_home: root.join("codex"), backups: root.join("backups"),
+            cache: root.join("cache"), logs: root.join("logs"), data_root: root, runtime,
+        };
+        paths.ensure()?;
+        let binary = locate_codex_binary(&paths)?;
+        assert_eq!(binary, runtime_binary(&package.join("bin"), "codex"));
+        ensure_codex_task_runtime(&binary)?;
+        let client = CodexClient::start(&paths, &[], None).await?;
+        client.initialize().await?;
+        let catalog = client.model_catalog().await?;
+        let models = catalog["data"].as_array().unwrap();
+        for name in ["gpt-6.3-astra", "gpt-6.1-sol", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"] {
+            assert!(models.iter().any(|m| m["model"] == name), "Missing {name}");
+        }
+        let started = client.request("thread/start", json!({
+            "model":"gpt-6.3-astra", "modelProvider":"openai", "cwd":paths.workspaces,
+            "ephemeral":true, "sandbox":"read-only", "approvalPolicy":"never"
+        })).await?;
+        assert_eq!(started["model"], "gpt-6.3-astra");
+        Ok(())
+    }
+
+    #[test]
+    fn task_completion_checks_status_and_reports_infrastructure_failure() {
+        let failed=json!({"params":{"turn":{"status":"failed","error":{"message":"model unavailable"}}}});
+        assert!(validate_task_completion(&failed).unwrap_err().to_string().contains("model unavailable"));
+        assert!(validate_task_completion(&json!({"params":{"turn":{"status":"completed"}}})).is_ok());
+        assert_eq!(validate_task_completion(&json!({"params":{"turn":{"status":"interrupted"}}})).unwrap_err().to_string(),"cancelled");
+        assert!(validate_task_completion(&json!({"params":{"turn":{}}})).is_err());
+        let missing=json!({"params":{"turn":{"status":"completed","items":[{"type":"agentMessage","text":"缺少 codex-code-mode-host，无法保存结果"}]}}});
+        assert!(validate_task_completion(&missing).unwrap_err().to_string().contains("工具运行时缺失"));
+    }
+
+    #[test]
+    fn task_runtime_requires_companion_and_model_rejection_is_exact() -> Result<()> {
+        let temp=TempDir::new()?;
+        let binary=runtime_binary(temp.path(),"codex");
+        let error=ensure_codex_task_runtime(&binary).unwrap_err().to_string();
+        assert!(error.contains("codex-code-mode-host"));
+        std::fs::write(runtime_binary(temp.path(),"codex-code-mode-host"),b"fixture")?;
+        assert!(ensure_codex_task_runtime(&binary).is_ok());
+        let error="The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account.";
+        assert!(chatgpt_model_rejected(error,"gpt-5.6-sol"));
+        assert!(!chatgpt_model_rejected(error,"gpt-6.1-sol"));
+        assert!(!chatgpt_model_rejected("401 Unauthorized","gpt-5.6-sol"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn auth_fixture(temp: &TempDir, state: &str) -> Result<AppPaths> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp.path().to_path_buf();
+        let paths = AppPaths {
+            database: root.join("database/careeros.sqlite3"), generated: root.join("generated"),
+            profile: root.join("profile"), workspaces: root.join("workspaces"),
+            codex_home: root.join("codex"), backups: root.join("backups"),
+            cache: root.join("cache"), logs: root.join("logs"), runtime: root.join("runtime"), data_root: root,
+        };
+        paths.ensure()?;
+        std::fs::create_dir_all(&paths.runtime)?;
+        std::fs::write(paths.codex_home.join("auth-state"), state)?;
+        let binary = paths.runtime.join("codex");
+        std::fs::write(&binary, r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+root = Path(os.environ['CODEX_HOME'])
+snapshot = (root / 'auth-state').read_text()
+def send(value):
+    print(json.dumps(value), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    if 'id' not in request: continue
+    method = request['method']
+    params = request.get('params', {})
+    with (root / 'calls.jsonl').open('a') as log:
+        log.write(json.dumps({'method': method, 'threadId': params.get('threadId'), 'model': params.get('model'), 'snapshot': snapshot}) + '\n')
+    result = {}
+    if method == 'model/list':
+        second = params.get('cursor') == 'page-two'
+        result = {'data': [{'model': 'gpt-6.3-astra' if second else 'gpt-6.1-sol'}],
+                  'nextCursor': 'page-two' if not second or snapshot == 'repeat' else None}
+    elif method == 'account/login/start':
+        snapshot = 'fresh'
+        (root / 'auth-state').write_text(snapshot)
+        result = {'loginId': 'fixture-login'}
+    elif method == 'account/read':
+        result = {'account': {'type': 'chatgpt'}, 'generation': snapshot}
+    elif method in ['thread/start', 'thread/resume']:
+        result = {'thread': {'id': 'fixture-thread'}}
+    elif method == 'turn/start':
+        result = {'turn': {'id': 'fixture-turn'}}
+    send({'id': request['id'], 'result': result})
+    if method == 'account/login/start':
+        send({'method': 'account/login/completed', 'params': {'loginId': 'fixture-login', 'success': True}})
+    if method == 'turn/start':
+        if snapshot != 'fresh':
+            message = "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account."
+            send({'method': 'error', 'params': {'threadId': 'fixture-thread', 'willRetry': False, 'error': {'message': message}}})
+        else:
+            send({'method': 'turn/completed', 'params': {'threadId': 'fixture-thread', 'turn': {'id': 'fixture-turn', 'status': 'completed', 'items': []}}})
+"#)?;
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::write(paths.runtime.join("codex-code-mode-host"), "fixture")?;
+        let conn = db::connect(&paths.database)?;
+        conn.execute_batch("CREATE TABLE provider_models(id TEXT PRIMARY KEY,provider_id TEXT,model_slug TEXT,enabled INTEGER,metadata_json TEXT);
+            CREATE TABLE task_model_defaults(task_type TEXT,provider_id TEXT,model_id TEXT,reasoning TEXT);
+            INSERT INTO provider_models VALUES('openai:gpt-6.1-sol','openai','gpt-6.1-sol',1,'{}');")?;
+        Ok(paths)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn model_list_collects_all_pages_and_rejects_repeated_cursors() -> Result<()> {
+        let temp = TempDir::new()?;
+        let manager = CodexManager::new(auth_fixture(&temp, "fresh")?);
+        let catalog = manager.model_list().await?;
+        assert_eq!(catalog["data"].as_array().unwrap().len(), 2);
+        assert_eq!(catalog["data"][1]["model"], "gpt-6.3-astra");
+        let other = TempDir::new()?;
+        let manager = CodexManager::new(auth_fixture(&other, "repeat")?);
+        assert!(manager.model_list().await.is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn login_refreshes_the_same_builtin_connection_used_by_tasks() -> Result<()> {
+        let temp = TempDir::new()?;
+        let paths = auth_fixture(&temp, "stale")?;
+        let manager = CodexManager::new(paths);
+        let login_client = manager.openai_client().await?;
+        let task_client = manager.client_for_provider("openai", Some("openai-active")).await?;
+        assert!(Arc::ptr_eq(&login_client, &task_client), "Login and jobs must share the same OAuth session");
+        manager.start_chatgpt_login().await?;
+        manager.wait_for_chatgpt_login("fixture-login").await?;
+        let refreshed = manager.client_for_provider("openai", Some("openai-active")).await?;
+        assert!(!Arc::ptr_eq(&refreshed, &task_client), "Successful login must invalidate cached clients");
+        assert_eq!(refreshed.request("account/read", json!({})).await?["generation"], "fresh");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_model_rejection_reconnects_once_without_changing_model_or_thread() -> Result<()> {
+        let temp = TempDir::new()?;
+        let paths = auth_fixture(&temp, "stale")?;
+        let manager = CodexManager::new(paths.clone());
+        manager.client_for_provider("openai", Some("openai-active")).await?;
+        std::fs::write(paths.codex_home.join("auth-state"), "fresh")?;
+        let result = manager.run_task(CodexTaskRequest {
+            prompt: "fixture".into(), workspace: paths.workspaces.clone(), provider_id: "openai".into(),
+            account_id: Some("openai-active".into()), model: "gpt-6.1-sol".into(),
+            reasoning: "high".into(), thread_id: None,
+        }, None, None).await?;
+        assert_eq!(result.thread_id, "fixture-thread");
+        let calls: Vec<Value> = std::fs::read_to_string(paths.codex_home.join("calls.jsonl"))?.lines()
+            .map(serde_json::from_str).collect::<serde_json::Result<_>>()?;
+        let turns: Vec<_> = calls.iter().filter(|c| c["method"] == "turn/start").collect();
+        assert_eq!(turns.len(), 2);
+        assert!(turns.iter().all(|c| c["model"] == "gpt-6.1-sol"));
+        assert_eq!(calls.iter().filter(|c| c["method"] == "thread/start").count(), 1);
+        assert!(calls.iter().any(|c| c["method"] == "thread/resume" && c["threadId"] == "fixture-thread"));
+        let enabled: bool = db::connect(&paths.database)?.query_row("SELECT enabled FROM provider_models", [], |r| r.get(0))?;
+        assert!(enabled, "A stale session must not disable a working model");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn genuine_model_rejection_stops_after_one_reconnect() -> Result<()> {
+        let temp = TempDir::new()?;
+        let paths = auth_fixture(&temp, "blocked")?;
+        let manager = CodexManager::new(paths.clone());
+        let result = manager.run_task(CodexTaskRequest {
+            prompt: "fixture".into(), workspace: paths.workspaces.clone(), provider_id: "openai".into(),
+            account_id: Some("openai-active".into()), model: "gpt-6.1-sol".into(),
+            reasoning: "high".into(), thread_id: None,
+        }, None, None).await;
+        assert!(result.unwrap_err().to_string().contains("ChatGPT/Codex 当前不支持模型"));
+        let calls: Vec<Value> = std::fs::read_to_string(paths.codex_home.join("calls.jsonl"))?.lines()
+            .map(serde_json::from_str).collect::<serde_json::Result<_>>()?;
+        assert_eq!(calls.iter().filter(|c| c["method"] == "turn/start").count(), 2);
+        let enabled: bool = db::connect(&paths.database)?.query_row("SELECT enabled FROM provider_models", [], |r| r.get(0))?;
+        assert!(!enabled);
+        Ok(())
+    }
+
 }

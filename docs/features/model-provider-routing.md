@@ -38,7 +38,8 @@ Settings calls the typed Tauri boundary, `providers.rs` validates the remote Res
 - Rust: `ProviderConnectionRequest`, `ProviderDiscovery`, `ProviderInfo`, `ProviderRuntimeConfig`, `CodexTaskRequest`.
 - TypeScript: `ProviderConnectionRequest`, `ProviderInfo`, `ProviderModelInfo`.
 - External API: Bearer-authenticated `GET <base>/models` and `POST <base>/responses`.
-- Codex config: custom `model_providers.<id>` with `base_url`, `env_key`, and `wire_api = "responses"`; `model_catalog_json` supplies discovered model metadata. Bundled Codex 0.162.1 receives these through global `-c` overrides because `--profile` is rejected for `app-server`.
+- Codex config: custom `model_providers.<id>` with `base_url`, `env_key`, and `wire_api = "responses"`; `model_catalog_json` supplies discovered model metadata. The pinned CLI receives provider and catalog settings through global `-c` overrides. Relay clients use `app-server --forced-login-method api`. ChatGPT login keeps the built-in account flow.
+- GPT-6.3 Astra uses the exact slug `gpt-6.3-astra`. The Responses adapter offers the five fixed API efforts from `low` through `max`. The built-in picker follows supported fixed efforts from the complete account catalog, including `ultra` when available. Persistent goals have a separate lifecycle and are outside the scheduled job contract.
 
 ## Safety Rules
 

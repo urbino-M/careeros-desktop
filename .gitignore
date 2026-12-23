@@ -2,13 +2,23 @@
 /target/
 /src-tauri/target/
 /src-tauri/gen/
+/src-tauri/tauri.local-signing.json
 **/*.rs.bk
 
 # Bundled third-party runtimes stay local and are attached to releases separately
 /src-tauri/resources/runtime/codex
+/src-tauri/resources/runtime/codex-darwin/
+/src-tauri/resources/runtime/codex-win32/
+/src-tauri/resources/runtime/.codex-stage-*/
 /src-tauri/resources/runtime/typst
 /src-tauri/resources/runtime/codex.exe
+/src-tauri/resources/runtime/codex-code-mode-host
+/src-tauri/resources/runtime/codex-code-mode-host.exe
 /src-tauri/resources/runtime/typst.exe
+/src-tauri/resources/runtime/careeros-interview-audio
+/src-tauri/resources/runtime/interview-semantic/
+/src-tauri/resources/runtime/libonnxruntime*
+/src-tauri/resources/runtime/onnxruntime.dll
 
 # Node / frontend build artifacts
 /node_modules/

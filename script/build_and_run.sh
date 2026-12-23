@@ -36,7 +36,8 @@ run_checks() {
 require_runtime_binaries() {
   local runtime_dir="$ROOT_DIR/src-tauri/resources/runtime"
   local name
-  for name in codex typst; do
+  python3 "$ROOT_DIR/script/prepare_codex_host.py"
+  for name in codex-darwin/bin/codex codex-darwin/bin/codex-code-mode-host codex-darwin/bin/codex-exec-server typst; do
     if [[ ! -x "$runtime_dir/$name" ]]; then
       echo "Missing bundled runtime executable: $runtime_dir/$name" >&2
       echo "Prepare the platform runtime files before packaging." >&2

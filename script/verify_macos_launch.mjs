@@ -1,22 +1,27 @@
 // Exercise the shipped bundle with disposable data, never the installed app.
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, realpathSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { verifyBundleResources } from './verify_bundle_resources.mjs';
 
 if (process.platform !== 'darwin') throw new Error('macOS is required');
 if (!process.argv[2]) throw new Error('Usage: node script/verify_macos_launch.mjs /path/to/CareerOS.app');
 const bundle = realpathSync(process.argv[2]);
+verifyBundleResources(bundle, 'darwin');
+const expectedVersion = JSON.parse(readFileSync(new URL('../src-tauri/tauri.conf.json', import.meta.url), 'utf8')).version;
+for (const key of ['CFBundleShortVersionString', 'CFBundleVersion']) {
+  const version = execFileSync('/usr/libexec/PlistBuddy', ['-c', `Print :${key}`, join(bundle, 'Contents/Info.plist')], { encoding: 'utf8' }).trim();
+  if (version !== expectedVersion) throw new Error(`${key} is ${version}; expected ${expectedVersion}`);
+}
 const executable = execFileSync('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleExecutable', join(bundle, 'Contents/Info.plist')], { encoding: 'utf8' }).trim();
 if (executable !== 'CareerOS') throw new Error(`Unexpected executable: ${executable}`);
 const binary = join(bundle, 'Contents/MacOS', executable);
 const root = mkdtempSync(join(tmpdir(), 'careeros-launch-'));
 console.log(`Test data and diagnostics: ${root}`);
 execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', bundle], { stdio: 'inherit' });
-for (const name of ['codex', 'typst']) {
-  execFileSync(join(bundle, 'Contents/Resources/resources/runtime', name), ['--version'], { stdio: 'inherit', timeout: 15000 });
-}
+execFileSync(join(bundle, 'Contents/Resources/resources/runtime/typst'), ['--version'], { stdio: 'inherit', timeout: 15000 });
 
 const matchingPids = () => execFileSync('/bin/ps', ['-axo', 'pid=,command='], { encoding: 'utf8' })
   .split('\n').flatMap(line => {

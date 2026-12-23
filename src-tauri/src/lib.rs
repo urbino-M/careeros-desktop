@@ -6,6 +6,10 @@ mod cv_schema;
 mod db;
 mod gmail;
 mod internship;
+mod interview;
+mod interview_audio;
+mod interview_commands;
+mod interview_desktop;
 mod materials;
 mod migration;
 mod models;
@@ -38,6 +42,9 @@ pub struct AppState {
     scheduler: Arc<Scheduler>,
     codex: Arc<CodexManager>,
     gmail: Arc<gmail::GmailManager>,
+    interview_audio: interview_audio::InterviewAudioManager,
+    interview_generation: interview_commands::InterviewGenerationManager,
+    interview_desktop: interview_desktop::DesktopManager,
 }
 
 #[tauri::command]
@@ -322,6 +329,11 @@ fn get_jobs(
     db::job_groups(&state.paths.database, page_size.unwrap_or(5)).map_err(display_error)
 }
 
+#[tauri::command(rename_all = "camelCase")]
+fn get_job_events(state: tauri::State<'_, AppState>, job_id: String) -> Result<Vec<models::JobEvent>, String> {
+    db::job_events(&state.paths.database, &job_id).map_err(display_error)
+}
+
 #[tauri::command]
 fn enqueue_job(
     state: tauri::State<'_, AppState>,
@@ -451,10 +463,12 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             let resource_dir = app.path().resource_dir()?;
             let paths = AppPaths::resolve(Some(&resource_dir))?;
             let migration = migration::initialize(&paths)?;
+            db::reconcile_recorded_model_rejections(&paths.database)?;
             let codex = Arc::new(CodexManager::new(paths.clone()));
             let gmail = Arc::new(gmail::GmailManager::new(paths.clone()));
             let scheduler = Arc::new(Scheduler::new(
@@ -464,6 +478,9 @@ pub fn run() {
             ));
             scheduler.start()?;
             app.manage(AppState {
+                interview_audio: interview_audio::InterviewAudioManager::new(paths.clone()),
+                interview_generation: interview_commands::InterviewGenerationManager::default(),
+                interview_desktop: interview_desktop::DesktopManager::default(),
                 paths,
                 migration,
                 scheduler,
@@ -502,6 +519,7 @@ pub fn run() {
             get_internship_profile,
             save_internship_profile,
             get_jobs,
+            get_job_events,
             enqueue_job,
             cancel_job,
             retry_job,
@@ -517,6 +535,40 @@ pub fn run() {
             get_cv_approval,
             create_gmail_draft,
             list_gmail_drafts,
+            interview_commands::get_interview_workspace,
+            interview_commands::save_interview_profile,
+            interview_commands::interview_profile_from_cv,
+            interview_commands::save_interview_document,
+            interview_commands::import_interview_document,
+            interview_commands::create_interview_session,
+            interview_commands::get_interview_session,
+            interview_commands::append_interview_transcript,
+            interview_commands::end_interview_session,
+            interview_commands::generate_interview_response,
+            interview_commands::cancel_interview_response,
+            interview_commands::run_interview_playground,
+            interview_commands::cancel_interview_playground,
+            interview_commands::update_interview_settings,
+            interview_commands::get_interview_audio_status,
+            interview_commands::start_interview_audio,
+            interview_commands::stop_interview_audio,
+            interview_commands::start_interview_audio_test,
+            interview_commands::stop_interview_audio_test,
+            interview_commands::capture_interview_screenshot,
+            interview_desktop::get_interview_screenshot,
+            interview_desktop::clear_interview_screenshot,
+            interview_commands::export_interview_session,
+            interview_commands::open_interview_overlay,
+            interview_desktop::get_interview_desktop,
+            interview_desktop::activate_interview_desktop,
+            interview_desktop::update_interview_desktop,
+            interview_commands::update_interview_delivery,
+            interview_commands::get_interview_questions,
+            interview_commands::save_interview_question,
+            interview_commands::update_interview_coding,
+            interview_commands::get_interview_semantic_status,
+            interview_commands::index_interview_knowledge,
+            interview_commands::export_interview_pdf,
         ])
         .build(tauri::generate_context!())
         .expect("CareerOS 启动失败");
@@ -526,6 +578,7 @@ pub fn run() {
             tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }
         ) {
             app_handle.state::<AppState>().scheduler.shutdown();
+            interview::semantic::shutdown();
         }
     });
 }

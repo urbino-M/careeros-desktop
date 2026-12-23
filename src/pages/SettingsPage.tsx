@@ -66,7 +66,7 @@ export function SettingsPage({ onRestartOnboarding }: { onRestartOnboarding: () 
       <SettingsSection index="02" title={t("任务默认模型")} icon={PlugZap} badge={t("可逐次覆盖")}>
         <button className="button ghost" disabled={refreshingModels} onClick={async () => {
           setRefreshingModels(true);
-          try { await api.codexModels(); await load(); setNotice(() => t("模型列表已更新；原任务默认设置保持不变。")); }
+          try { await api.codexModels(); await load(); setNotice(() => t("模型列表已更新；不可用的默认模型已替换，其他设置保留。")); }
           catch (value) { setNotice(errorMessage(value)); }
           finally { setRefreshingModels(false); }
         }}><RefreshCw size={16} /> {t(refreshingModels ? "正在刷新模型…" : "刷新可用模型")}</button>
@@ -345,6 +345,7 @@ export function ProviderConnectionSettings({ providers, onChanged }: { providers
 
 export function DefaultRow({ value, providers, onSaved }: { value: TaskModelDefault; providers: ProviderInfo[]; onSaved: (message: UiNotice) => void }) {
   const [draft, setDraft] = useState(value);
+  useEffect(() => setDraft(value), [value.modelId, value.providerId, value.reasoning]);
   const provider = providers.find((item) => item.id === draft.providerId);
   const enabledProviders = providers.filter((item) => item.enabled);
   const selectedModel = provider?.models.find((model) => model.id === draft.modelId);
@@ -353,7 +354,7 @@ export function DefaultRow({ value, providers, onSaved }: { value: TaskModelDefa
     <div className="default-row">
       <strong>{t(taskLabels[value.taskType] || value.taskType)}</strong>
       <select aria-label={t("Agent 服务")} value={draft.providerId} onChange={(event) => { const next = enabledProviders.find((item) => item.id === event.target.value)!; const model = next.models.find((item) => item.enabled); const levels = model?.reasoningLevels || []; setDraft({ ...draft, providerId: next.id, modelId: model?.id || "", reasoning: levels.includes("high") ? "high" : levels[0] || "medium" }); }}>{enabledProviders.map((item) => <option value={item.id} key={item.id}>{item.displayName}</option>)}</select>
-      <select aria-label={t("模型")} value={draft.modelId} onChange={(event) => { const model = provider?.models.find((item) => item.id === event.target.value); const levels = model?.reasoningLevels || []; setDraft({ ...draft, modelId: event.target.value, reasoning: levels.includes(draft.reasoning) ? draft.reasoning : levels.includes("high") ? "high" : levels[0] || "medium" }); }}>{provider?.models.filter((model) => model.enabled).map((model) => <option value={model.id} key={model.id}>{modelDisplayLabel(draft.providerId,model.displayName)}</option>)}</select>
+      <select aria-label={t("模型")} value={draft.modelId} onChange={(event) => { const model = provider?.models.find((item) => item.id === event.target.value); const levels = model?.reasoningLevels || []; setDraft({ ...draft, modelId: event.target.value, reasoning: levels.includes(draft.reasoning) ? draft.reasoning : levels.includes("high") ? "high" : levels[0] || "medium" }); }}>{(!selectedModel || !selectedModel.enabled) && <option value={draft.modelId} disabled>{t("原模型不可用，请重新选择")} ({draft.modelId})</option>}{provider?.models.filter((model) => model.enabled).map((model) => <option value={model.id} key={model.id}>{modelDisplayLabel(draft.providerId,model.displayName)}</option>)}</select>
       <select aria-label={t("推理强度")} value={draft.reasoning} onChange={(event) => setDraft({ ...draft, reasoning: event.target.value })}>{reasoningLevels.map((item) => <option value={item} key={item}>{reasoningLabel(item)}</option>)}</select>
       <button onClick={() => api.saveTaskDefault(draft).then(() => onSaved(uiNotice("{0}默认模型已保存。", () => t(taskLabels[draft.taskType] || draft.taskType))))}><Save size={15} /> {t(" 保存")}</button>
     </div>

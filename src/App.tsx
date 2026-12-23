@@ -11,6 +11,7 @@ import type { ApplicationFilter, ApplicationTab, AppRoute, CareerSystem, Onboard
 import { useUiPreferences } from "./uiPreferences";
 import { t } from "./i18n";
 import type { AutomationComposer } from "./types";
+import { InterviewPage } from "./interview/InterviewPage";
 
 const applicationStatuses: ApplicationFilter[] = [
   "ready_to_contact",
@@ -38,6 +39,7 @@ export function parseHash(hashValue = window.location.hash): AppRoute {
     return { page: "automation", composer: value === "internship_search" ? value as AutomationComposer : undefined };
   }
   if (page === "settings") return { page: "settings" };
+  if (page === "interview") return { page: "interview", sessionId: value ? decodeURIComponent(value) : undefined, overlay: section === "overlay" };
   if (page === "application" && value) {
     const allowedTabs: ApplicationTab[] = ["cv", "cover_letter", "checklist", "email_en", "email_zh", "fit", "pi", "revision", "reply", "other"];
     const prefixed = isCareerSystem(origin);
@@ -81,6 +83,7 @@ export function routeHash(route: AppRoute) {
     case "dashboard": return "#/dashboard";
     case "automation": return route.composer ? `#/automation/${route.composer}` : "#/automation";
     case "settings": return "#/settings";
+    case "interview": return route.sessionId ? `#/interview/${encodeURIComponent(route.sessionId)}${route.overlay ? "/overlay" : ""}` : "#/interview";
     case "applications": return route.view === "strategy"
       ? `#/applications/${route.careerSystem}/strategy`
       : `#/applications/${route.careerSystem}/${route.status}${route.careerSystem === "postdoc" && route.category ? `/${route.category}` : ""}`;
@@ -120,6 +123,10 @@ export default function App() {
     else window.location.hash = nextHash;
   }, []);
 
+  if (route.page === "interview" && route.overlay) {
+    return <InterviewPage key={route.sessionId || "overlay"} sessionId={route.sessionId} overlay onNavigate={navigate} />;
+  }
+
   if (onboardingError) {
     return <div className="onboarding-boot"><strong>{t("无法读取开始使用资料")}</strong><p>{onboardingError}</p><button onClick={loadOnboarding}>{t("重新读取")}</button></div>;
   }
@@ -142,6 +149,7 @@ export default function App() {
         const saved = await api.saveOnboardingProfile({ ...onboarding, completed: false, currentStep: 0 });
         setOnboarding(saved);
       }} />}
+      {route.page === "interview" && <InterviewPage key={route.sessionId || "setup"} sessionId={route.sessionId} overlay={route.overlay} onNavigate={navigate} />}
     </Shell>
   );
 }

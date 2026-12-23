@@ -1,4 +1,8 @@
 export const automationMessages: Record<string, string> = {
+  "当前 ChatGPT/Codex 账号不支持所选模型。请点击“调整后重新运行”选择其他模型；原会话会保留。": "Your ChatGPT/Codex account does not support this model. Choose another under Adjust and retry; the original conversation will be retained.",
+  "加载完整执行轨迹": "Load full execution history",
+  "正在读取完整轨迹…": "Loading full history\u2026",
+
   "返回仪表盘": "Back to dashboard",
   "本地 Agent 控制": "NATIVE AGENT CONTROL",
   "Agent 运行中心": "Agent Control Center",
